@@ -41,6 +41,16 @@ import {
   type WeakSignalInput,
 } from '../lib/ai';
 
+// Formal AI kill switch (CDC: "mode IA désactivable"). Defaults to enabled
+// so existing deployments without the env var set keep working; set
+// AI_ENABLED=false to stop new recommendations/diagnoses from being
+// generated. Reading and validating previously-generated insights (GET
+// /ai/insights, PATCH /ai/insights/:id) is intentionally NOT gated — turning
+// generation off shouldn't hide a manager's existing review queue.
+function isAiEnabled(): boolean {
+  return process.env.AI_ENABLED !== 'false';
+}
+
 type AuthUser = {
   id: string;
   email: string;
@@ -134,6 +144,20 @@ async function collectWeakSignals(
   };
 }
 
+/** Append a Sprint Doctor run so the score can be charted over time (kpi_snapshots, like team_pulse). */
+async function storeSprintDoctorSnapshot(
+  boardId: string,
+  score: number,
+  verdict: string,
+  metrics: unknown,
+) {
+  await db.execute({
+    sql: `INSERT INTO kpi_snapshots (id, scope, scope_id, kpi_type, payload)
+          VALUES (?, ?, ?, 'sprint_doctor', ?)`,
+    args: [crypto.randomUUID(), 'board', boardId, JSON.stringify({ score, verdict, metrics })],
+  });
+}
+
 /** Persist each recommendation as a pending insight and return the stored rows. */
 async function storeInsights(
   scope: 'team' | 'board',
@@ -193,6 +217,11 @@ export default new Elysia()
       return { message: 'Forbidden' };
     }
 
+    if (!isAiEnabled()) {
+      set.status = 503;
+      return { message: 'AI recommendation generation is currently disabled' };
+    }
+
     const days = Number(query.days) > 0 ? Number(query.days) : 30;
 
     const [members, projectIds, pulse] = await Promise.all([
@@ -244,6 +273,11 @@ export default new Elysia()
       return { message: 'Forbidden' };
     }
 
+    if (!isAiEnabled()) {
+      set.status = 503;
+      return { message: 'AI recommendation generation is currently disabled' };
+    }
+
     const days = Number(query.days) > 0 ? Number(query.days) : 14;
     const [tasks, history] = await Promise.all([
       fetchBoardTasks(params.boardId),
@@ -252,6 +286,11 @@ export default new Elysia()
 
     const diagnosis = diagnoseSprint(tasks, history, days);
     const findings = await storeInsights('board', params.boardId, diagnosis.findings);
+
+    // Persisted separately from ai_insights (which only keeps the findings
+    // that passed the rule engine) so the score itself has a trend history —
+    // same snapshot pattern as kpi_snapshots/team_pulse.
+    await storeSprintDoctorSnapshot(params.boardId, diagnosis.score, diagnosis.verdict, diagnosis.metrics);
 
     return {
       boardId: params.boardId,
@@ -287,6 +326,11 @@ export default new Elysia()
     if (!allowed) {
       set.status = 403;
       return { message: 'Forbidden' };
+    }
+
+    if (!isAiEnabled()) {
+      set.status = 503;
+      return { message: 'AI recommendation generation is currently disabled' };
     }
 
     const days = Number(query.days) > 0 ? Number(query.days) : 30;

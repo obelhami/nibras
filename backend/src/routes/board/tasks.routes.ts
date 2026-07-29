@@ -192,6 +192,22 @@ export default new Elysia()
       return { message: 'Task not found' };
     }
 
+    // P0 — Contrôle de propriété : seuls l'assignee, le propriétaire du board,
+    // le manager et l'admin peuvent modifier une tâche.
+    const patchAssigneesResult = await db.execute({
+      sql: 'SELECT user_email FROM task_assignees WHERE task_id = ?',
+      args: [task.id],
+    });
+    const patchAssigneeEmails = (patchAssigneesResult.rows as unknown as { user_email: string }[]).map(r => r.user_email);
+    const isPatchAssignee = patchAssigneeEmails.includes(user.email) || task.assignee_email === user.email;
+    const isPatchBoardOwner = boardAccess.board.owner_email === user.email;
+    const isPatchManagerOrAdmin = user.role === 'manager' || user.role === 'admin';
+
+    if (!isPatchAssignee && !isPatchBoardOwner && !isPatchManagerOrAdmin) {
+      set.status = 403;
+      return { message: 'You can only edit tasks assigned to you. Ask a manager to reassign the task.' };
+    }
+
     const updates: string[] = [];
     const values: Array<string | number | null> = [];
 

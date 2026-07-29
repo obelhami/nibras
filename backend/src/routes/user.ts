@@ -7,6 +7,7 @@ import { sendVerificationEmail } from '../../email';
 import { checkRateLimit, clientIpFromHeaders } from '../lib/rateLimit';
 import { logAuditEvent } from '../lib/audit';
 import { requirePermission } from '../lib/guard';
+import { hashToken } from '../lib/crypto';
 
 const TESTING_MODE = process.env.TESTING_MODE === 'true';
 
@@ -98,7 +99,7 @@ export default new Elysia()
       expiresAt.setDate(expiresAt.getDate() + 7);
       await db.execute({
         sql: 'INSERT INTO refresh_tokens (token, email, expires_at) VALUES (?, ?, ?)',
-        args: [refreshToken, email, expiresAt.toISOString()],
+        args: [hashToken(refreshToken), email, expiresAt.toISOString()],
       });
 
       await logAuditEvent({ action: 'register', actorEmail: email, targetType: 'user', targetId: email });
@@ -220,7 +221,7 @@ export default new Elysia()
     expiresAt.setDate(expiresAt.getDate() + 7);
     await db.execute({
       sql: 'INSERT INTO refresh_tokens (token, email, expires_at) VALUES (?, ?, ?)',
-      args: [refreshToken, payload.email, expiresAt.toISOString()],
+      args: [hashToken(refreshToken), payload.email, expiresAt.toISOString()],
     });
 
     await logAuditEvent({
@@ -297,8 +298,7 @@ export default new Elysia()
     expiresAt.setDate(expiresAt.getDate() + 7);
     await db.execute({
       sql: 'INSERT INTO refresh_tokens (token, email, expires_at) VALUES (?, ?, ?)',
-      args: [refreshToken, payload.email, expiresAt.toISOString()],
-    });
+      args: [hashToken(refreshToken), payload.email, expiresAt.toISOString()],    });
 
     await logAuditEvent({
       action: 'role_assigned',
@@ -373,7 +373,7 @@ export default new Elysia()
     expiresAt.setDate(expiresAt.getDate() + 7);
     await db.execute({
       sql: 'INSERT INTO refresh_tokens (token, email, expires_at) VALUES (?, ?, ?)',
-      args: [refreshToken, user.email, expiresAt.toISOString()],
+      args: [hashToken(refreshToken), user.email, expiresAt.toISOString()],
     });
 
     await logAuditEvent({

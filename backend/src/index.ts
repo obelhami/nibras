@@ -19,9 +19,13 @@ import kpiGlossaryRoutes from './routes/kpi-glossary';
 import auditRoutes from './routes/audit';
 import { runTasksMigrations } from './lib/migrations';
 import { startTrelloSyncWorker } from './lib/trello';
-
+import adminRoutes from './routes/admin';
 runTasksMigrations().catch((err) => console.error('❌ Tasks migrations failed:', err));
-
+// P5 — Garde-fou TESTING_MODE en production
+if (process.env.NODE_ENV === 'production' && process.env.TESTING_MODE === 'true') {
+  console.error('❌ FATAL: TESTING_MODE=true is not allowed in production. Exiting.');
+  process.exit(1);
+}
 // NODE_ENV=test est défini par `bun test` — le worker n'a rien à faire dans la suite.
 // (TESTING_MODE=true reste le mode dev normal : il ne doit pas couper le worker.)
 if (process.env.NODE_ENV !== 'test') {
@@ -94,6 +98,8 @@ const app = new Elysia()
   .use(aiRoutes)
   .use(kpiGlossaryRoutes)
   .use(auditRoutes)
+  .use(auditRoutes)
+  .use(adminRoutes)
   .listen(3000);
 
 console.log('Elysia server is running on http://localhost:3000');

@@ -5,6 +5,7 @@ import { requirePermission } from '../lib/guard';
 import { permissionDenied, forbidden, notFound, validationError, conflict, internalError } from '../lib/errors';
 import { parsePagination, buildPaginationMeta } from '../lib/pagination';
 import { normalizeText, isValidDateString, isValidDateRange } from '../lib/validation';
+import { logAuditEvent } from '../lib/audit';
 
 const ALLOWED_STATUSES = ['active', 'on_hold', 'completed', 'archived'];
 
@@ -47,19 +48,13 @@ async function getProjectById(projectId: string) {
     sql: 'SELECT * FROM projects WHERE id = ?',
     args: [projectId],
   });
-
   return result.rows[0] as unknown as ProjectRow | undefined;
 }
 
-// Certaines bases n'ont pas (encore) la colonne `updated_at` sur `projects`
-// (la migration de db.ts peut échouer silencieusement selon l'environnement
-// Turso). On vérifie une seule fois, en cache, plutôt que de planter sur
-// chaque PATCH avec "no such column: updated_at".
 let hasUpdatedAtColumnCache: boolean | null = null;
 
 async function hasUpdatedAtColumn(): Promise<boolean> {
   if (hasUpdatedAtColumnCache !== null) return hasUpdatedAtColumnCache;
-
   try {
     const result = await db.execute('PRAGMA table_info(projects)');
     const columns = (result.rows as unknown as Array<{ name: string }>).map((row) => row.name);
@@ -67,20 +62,12 @@ async function hasUpdatedAtColumn(): Promise<boolean> {
   } catch {
     hasUpdatedAtColumnCache = false;
   }
-
   return hasUpdatedAtColumnCache;
 }
 
-// Manager/admin control : admin = accès total, manager = uniquement
-// ses propres projets (créateur ou team qu'il manage). BR-07 du CDC.
 async function canAccessProject(project: ProjectRow, user: AuthUser): Promise<boolean> {
   if (user.role === 'admin') return true;
-
-  // Number(...) plutôt que String(...) : tolère "58" et "58.0" comme
-  // identiques (driver Turso qui peut stocker un id numérique des deux
-  // façons selon le contexte d'insertion).
   if (Number(project.created_by) === Number(user.id)) return true;
-
   const result = await db.execute({
     sql: `
       SELECT 1
@@ -91,27 +78,24 @@ async function canAccessProject(project: ProjectRow, user: AuthUser): Promise<bo
     `,
     args: [project.id, String(user.id)],
   });
-
   return result.rows.length > 0;
 }
 
 export default new Elysia()
+
   // CRUD - Create
   .post('/projects', async ({ headers, body, set }) => {
     const user = await requirePermission(headers.authorization, 'create_project', set as unknown as { status: number });
     if (!user) return permissionDenied(set);
 
-    // Validate name
     const name = normalizeText(body.name);
     if (!name) return validationError(set, 'Project name is required');
 
-    // Validate status
     const status = body.status ?? 'active';
     if (!ALLOWED_STATUSES.includes(status)) {
       return validationError(set, `Status must be one of: ${ALLOWED_STATUSES.join(', ')}`);
     }
 
-    // Validate dates
     const startDate = normalizeText(body.startDate) || null;
     const endDate = normalizeText(body.endDate) || null;
 
@@ -151,23 +135,20 @@ export default new Elysia()
     }),
   })
 
-  // CRUD - Read (liste) + Filter by status + Pagination + Manager/admin control
+  // CRUD - Read (liste)
   .get('/projects', async ({ headers, query, set }) => {
     const user = await requirePermission(headers.authorization, 'view_project', set as unknown as { status: number });
     if (!user) return permissionDenied(set);
 
-    // Filter by status
     if (query.status && !ALLOWED_STATUSES.includes(query.status)) {
       return validationError(set, `Status must be one of: ${ALLOWED_STATUSES.join(', ')}`);
     }
 
-    // Pagination
     const { page, limit, offset } = parsePagination(query);
 
     const conditions: string[] = [];
     const args: Array<string | number> = [];
 
-    // Manager/admin control
     if (user.role !== 'admin') {
       conditions.push(`
         (
@@ -182,7 +163,6 @@ export default new Elysia()
       args.push(String(user.id), String(user.id));
     }
 
-    // Filter by status
     if (query.status) {
       conditions.push('p.status = ?');
       args.push(query.status);
@@ -196,7 +176,6 @@ export default new Elysia()
     });
     const total = Number((countResult.rows[0] as unknown as { total: number | string }).total ?? 0);
 
-    // Pagination
     const listResult = await db.execute({
       sql: `
         SELECT p.* FROM projects p
@@ -212,7 +191,7 @@ export default new Elysia()
     return { projects, pagination: buildPaginationMeta(page, limit, total) };
   })
 
-  // CRUD - Read (un projet) + Manager/admin control
+  // CRUD - Read (un projet)
   .get('/projects/:projectId', async ({ headers, params, set }) => {
     const user = await requirePermission(headers.authorization, 'view_project', set as unknown as { status: number });
     if (!user) return permissionDenied(set);
@@ -226,7 +205,7 @@ export default new Elysia()
     return { project: serializeProject(project) };
   })
 
-  // CRUD - Update + Validate status/dates + Manager/admin control
+  // CRUD - Update
   .patch('/projects/:projectId', async ({ headers, params, body, set }) => {
     const user = await requirePermission(headers.authorization, 'create_project', set as unknown as { status: number });
     if (!user) return permissionDenied(set);
@@ -252,7 +231,6 @@ export default new Elysia()
       args.push(normalizeText(body.description) || null);
     }
 
-    // Validate status
     if (typeof body.status === 'string') {
       if (!ALLOWED_STATUSES.includes(body.status)) {
         return validationError(set, `Status must be one of: ${ALLOWED_STATUSES.join(', ')}`);
@@ -264,7 +242,6 @@ export default new Elysia()
     const nextStartDate = typeof body.startDate === 'string' ? (normalizeText(body.startDate) || null) : project.start_date;
     const nextEndDate = typeof body.endDate === 'string' ? (normalizeText(body.endDate) || null) : project.end_date;
 
-    // Validate dates
     if (typeof body.startDate === 'string') {
       if (nextStartDate && !isValidDateString(nextStartDate)) {
         return validationError(set, 'startDate must be a valid date (YYYY-MM-DD)');
@@ -314,7 +291,7 @@ export default new Elysia()
     }),
   })
 
-  // CRUD - Delete + Manager/admin control (admin only)
+  // CRUD - Delete (admin only)
   .delete('/projects/:projectId', async ({ headers, params, set }) => {
     const user = await requirePermission(headers.authorization, 'view_project', set as unknown as { status: number });
     if (!user) return permissionDenied(set);
@@ -327,16 +304,27 @@ export default new Elysia()
     if (!project) return notFound(set, 'Project not found');
 
     try {
+      // P3 — linked_project : volontairement optionnel (NULL autorisé).
+      // La suppression d'un projet désassocie les boards sans les supprimer.
       await db.execute({ sql: 'UPDATE boards SET linked_project = NULL WHERE linked_project = ?', args: [params.projectId] });
       await db.execute({ sql: 'DELETE FROM projects WHERE id = ?', args: [params.projectId] });
     } catch (error) {
       return internalError(set, 'Failed to delete project');
     }
 
+    // M06 — Audit log sur suppression de projet
+    await logAuditEvent({
+      action: 'task_deleted',
+      actorEmail: user.email,
+      targetType: 'project',
+      targetId: params.projectId,
+      details: { action: 'project_deleted', name: project.name },
+    });
+
     return { message: 'Project deleted successfully' };
   })
 
-  // Lier une team à un projet (existant, scope ajouté)
+  // Lier une team à un projet
   .post('/projects/:projectId/teams', async ({ headers, params, body, set }) => {
     const user = await requirePermission(headers.authorization, 'create_project', set as unknown as { status: number });
     if (!user) return permissionDenied(set);
@@ -371,12 +359,11 @@ export default new Elysia()
 
     return { message: 'Team assigned to project' };
   }, {
-    body: t.Object({
-      teamId: t.String(),
-    }),
+    body: t.Object({ teamId: t.String() }),
   })
 
-  // Détacher une team d'un projet (nouveau)
+  // Détacher une team d'un projet
+  // P3 — Tests sur désassociation dans src/tests/board-project-dissociation.test.ts
   .delete('/projects/:projectId/teams/:teamId', async ({ headers, params, set }) => {
     const user = await requirePermission(headers.authorization, 'create_project', set as unknown as { status: number });
     if (!user) return permissionDenied(set);

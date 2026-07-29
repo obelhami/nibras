@@ -4,6 +4,7 @@ import { db } from '../../../db';
 import { recalculateBoardState } from './metrics';
 import {
   type ColumnRow,
+  getAccessibleBoard,
   getCurrentUser,
   getManageableBoard,
   normalizeText,
@@ -11,6 +12,35 @@ import {
 } from './shared';
 
 export default new Elysia()
+.get('/boards/:boardId/columns', async ({ headers, params, set }) => {
+  const user = await getCurrentUser(headers.authorization);
+
+  if (!user) {
+    set.status = 401;
+    return { message: 'Unauthorized' };
+  }
+
+  const boardAccess = await getAccessibleBoard(params.boardId, user);
+
+  if ('error' in boardAccess) {
+    set.status = boardAccess.status;
+    return { message: boardAccess.error };
+  }
+
+  const result = await db.execute({
+    sql: `
+      SELECT *
+      FROM board_columns
+      WHERE board_id = ?
+      ORDER BY position ASC
+    `,
+    args: [params.boardId],
+  });
+
+  return {
+    columns: result.rows,
+  };
+})
   .post('/boards/:boardId/columns', async ({ headers, params, body, set }) => {
     const user = await getCurrentUser(headers.authorization);
     if (!user) {

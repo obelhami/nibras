@@ -5,7 +5,7 @@ import { verifyAuthToken } from '../lib/jwt';
 import { unauthorized, forbidden, notFound, validationError, conflict, internalError } from '../lib/errors';
 import { parsePagination, buildPaginationMeta } from '../lib/pagination';
 import { normalizeText } from '../lib/validation';
-
+import { logAuditEvent } from '../lib/audit';
 type AuthUser = {
   id: number | string;
   username: string;
@@ -222,6 +222,17 @@ export default new Elysia()
       args: [...args, params.teamId],
     });
 
+    // P2 — Audit log sur changement de manager
+    if (typeof body.managerId === 'string') {
+      await logAuditEvent({
+        action: 'role_assigned',
+        actorEmail: user.email,
+        targetType: 'team',
+        targetId: params.teamId,
+        details: { action: 'manager_changed', newManagerId: body.managerId },
+      });
+    }
+
     const updated = await getTeamById(params.teamId);
     return { message: 'Team updated successfully', team: updated ? serializeTeam(updated) : null };
   }, {
@@ -305,6 +316,24 @@ export default new Elysia()
       return internalError(set);
     }
 
+// P2 — Audit log sur ajout de membre
+await logAuditEvent({
+  action: 'role_assigned',
+  actorEmail: user.email,
+  targetType: 'team',
+  targetId: params.teamId,
+  details: { action: 'member_added', userId: String(member.id), email: member.email },
+});
+
+    // P2 — Audit log sur ajout de membre
+    await logAuditEvent({
+      action: 'role_assigned',
+      actorEmail: user.email,
+      targetType: 'team',
+      targetId: params.teamId,
+      details: { action: 'member_added', userId: String(member.id), email: member.email },
+    });
+
     return { message: 'Member added successfully' };
   }, {
     body: t.Object({
@@ -334,5 +363,14 @@ export default new Elysia()
       args: [params.teamId, params.userId],
     });
 
-    return { message: 'Member removed successfully' };
+// P2 — Audit log sur retrait de membre
+await logAuditEvent({
+  action: 'role_assigned',
+  actorEmail: user.email,
+  targetType: 'team',
+  targetId: params.teamId,
+  details: { action: 'member_removed', userId: params.userId },
+});
+
+return { message: 'Member removed successfully' };
   });

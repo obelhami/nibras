@@ -120,7 +120,7 @@ async function fetchBoardProactiveTasks(boardId: string): Promise<ProactiveTaskR
   return result.rows as unknown as ProactiveTaskRow[];
 }
 
-async function getBoard(boardId: string) {
+export async function getBoard(boardId: string) {
   const result = await db.execute({
     sql: 'SELECT id, owner_email, visibility, team_id FROM boards WHERE id = ?',
     args: [boardId],
@@ -148,7 +148,7 @@ async function isManagerOfTeam(teamId: string | null, userId: string): Promise<b
   return result.rows.length > 0;
 }
 
-async function canViewBoardKpis(
+export async function canViewBoardKpis(
   board: { owner_email: string; visibility: string; team_id: string | null },
   user: AuthUser,
 ): Promise<boolean> {
@@ -563,3 +563,4 @@ export async function computeTeamPulseForTeam(teamId: string, days: number) {
 
   return computeTeamPulse(tasks, history, memberCount, reassignments);
 }
+

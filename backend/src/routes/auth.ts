@@ -92,13 +92,13 @@ export default new Elysia()
       });
       const existingUser = userResult.rows[0] as { role: string | null } | undefined;
 
-      const token = jsonwebtoken.sign({
-        sub: googleUser.id,
-        email: googleUser.email,
-        name: googleUser.name,
-        picture: googleUser.picture,
-        ...(existingUser?.role ? { role: existingUser.role } : {}),
-      }, JWT_SECRET);
+// Unification JWT Google OAuth — même format que login classique
+    const token = createAccessToken({
+      id: googleUser.id,
+      username: googleUser.name,
+      email: googleUser.email,
+      role: existingUser?.role ?? null,
+    });
 
       const redirectPath = existingUser?.role ? '/dashboard' : '/choose-role';
       set.status = 302;

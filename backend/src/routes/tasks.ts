@@ -332,12 +332,19 @@ export default new Elysia()
   })
 
   // ── PATCH /boards/:boardId/tasks/:taskId/riskScore — riskScore (P0) ────
-  .patch('/boards/:boardId/tasks/:taskId/riskScore', async ({ headers, params, body, set }) => {
-    const user = await getCurrentUser(headers.authorization);
-    if (!user) return unauthorized(set);
+// ── PATCH /boards/:boardId/tasks/:taskId/riskScore — riskScore (P0) ────
+// Restreint aux managers et admins uniquement.
+.patch('/boards/:boardId/tasks/:taskId/riskScore', async ({ headers, params, body, set }) => {
+  const user = await getCurrentUser(headers.authorization);
+  if (!user) return unauthorized(set);
 
-    const board = await getBoard(params.boardId, user);
-    if (!board) return notFound(set, 'Board not found or access denied');
+  // P0 — riskScore : manager/admin uniquement
+  if (user.role !== 'manager' && user.role !== 'admin') {
+    return forbidden(set, 'Only managers and admins can update the risk score.');
+  }
+
+  const board = await getBoard(params.boardId, user);
+  if (!board) return notFound(set, 'Board not found or access denied');
 
     const taskResult = await db.execute({
       sql: 'SELECT id FROM tasks WHERE id = ? AND board_id = ?',
@@ -439,7 +446,20 @@ export default new Elysia()
     });
     const task = taskResult.rows[0] as unknown as TaskRow | undefined;
     if (!task) return notFound(set, 'Task not found');
-
+    
+    
+    // P0 — Contrôle de propriété : seuls l'assignee, le propriétaire du board,
+    // le manager et l'admin peuvent clore une tâche.
+    const closeAssignees = await getTaskAssignees(task.id);
+    const closeAssigneeEmails = closeAssignees.map((a: string) => a);
+    const isCloseAssignee = closeAssigneeEmails.includes(user.email) || task.assignee_email === user.email;
+    const isCloseBoardOwner = board.owner_email === user.email;
+    const isCloseManagerOrAdmin = user.role === 'manager' || user.role === 'admin';
+    
+    if (!isCloseAssignee && !isCloseBoardOwner && !isCloseManagerOrAdmin) {
+      return forbidden(set, 'You can only close tasks assigned to you. Ask a manager to close this task.');
+    }
+    
     // Business validation 1 : déjà fermée
     if (task.status_slug === 'done') {
       return validationError(set, 'Task is already closed');

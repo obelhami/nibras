@@ -1,37 +1,52 @@
 import jsonwebtoken from 'jsonwebtoken';
 
-const jwtSecret = process.env.JWT_SECRET ?? 'dev-secret-change-me';
+const jwtSecret = process.env.JWT_SECRET;
 
-export const createAccessToken = (user: { id?: string; username: string; email: string; role?: string | null }) =>
+// Lot 02-A — Garde-fou : JWT_SECRET obligatoire hors tests
+if (!jwtSecret && process.env.NODE_ENV === 'production') {
+  console.error('❌ FATAL: JWT_SECRET is required in production. Exiting.');
+  process.exit(1);
+}
+
+const secret = jwtSecret ?? 'dev-secret-change-me';
+
+export const createAccessToken = (user: {
+  id?: string | number;
+  username: string;
+  email: string;
+  role?: string | null;
+}) =>
   jsonwebtoken.sign(
-    { ...(user.id ? { userId: user.id } : {}), email: user.email, username: user.username, ...(user.role ? { role: user.role } : {}) },
-    jwtSecret,
+    {
+      // Lot 02-A — signer avec String(user.id) et non user.email
+      ...(user.id !== undefined ? { userId: String(user.id) } : {}),
+      email: user.email,
+      username: user.username,
+      ...(user.role ? { role: user.role } : {}),
+    },
+    secret,
     { expiresIn: '15m' }
   );
 
 export const createRefreshToken = (user: { email: string }) =>
   jsonwebtoken.sign(
     { email: user.email },
-    jwtSecret,
+    secret,
     { expiresIn: '7d' }
   );
 
 export const createVerificationToken = (user: { username: string; email: string }) =>
   jsonwebtoken.sign(
     { email: user.email, username: user.username, purpose: 'verification' },
-    jwtSecret,
+    secret,
     { expiresIn: '24h' }
   );
 
 export const verifyAuthToken = (authorizationHeader: string | undefined) => {
-  if (!authorizationHeader?.startsWith('Bearer ')) {
-    return null;
-  }
-
+  if (!authorizationHeader?.startsWith('Bearer ')) return null;
   const token = authorizationHeader.slice('Bearer '.length);
-
   try {
-    return jsonwebtoken.verify(token, jwtSecret) as {
+    return jsonwebtoken.verify(token, secret) as {
       userId?: string;
       email: string;
       username: string;

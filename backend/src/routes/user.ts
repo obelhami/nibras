@@ -9,7 +9,7 @@ import { logAuditEvent } from '../lib/audit';
 import { requirePermission } from '../lib/guard';
 
 const TESTING_MODE = process.env.TESTING_MODE === 'true';
-
+// admin retiré de la liste — impossible de se l'attribuer seul
 const SELF_ASSIGNABLE_ROLES = ['manager', 'developer'];
 
 export default new Elysia()
@@ -211,6 +211,12 @@ export default new Elysia()
     await db.execute({
       sql: 'UPDATE users SET role = ? WHERE email = ?',
       args: [role, payload.email],
+    });
+
+    // Lot 01-B — Révoquer toutes les sessions actives au changement de rôle
+    await db.execute({
+      sql: 'DELETE FROM refresh_tokens WHERE email = ?',
+      args: [payload.email],
     });
 
     const accessToken = createAccessToken({ username: payload.username, email: payload.email, role });
@@ -522,6 +528,11 @@ export default new Elysia()
       const hashedPassword = await bcrypt.hash(newPassword, 10);
       updates.push('password = ?');
       values.push(hashedPassword);
+      // Lot 02-A — Révoquer toutes les sessions après changement de mot de passe
+      await db.execute({
+        sql: 'DELETE FROM refresh_tokens WHERE email = ?',
+        args: [user.email],
+      });
     }
 
     if (updates.length === 0) {
@@ -611,7 +622,11 @@ export default new Elysia()
       sql: 'UPDATE users SET role = ? WHERE email = ?',
       args: [role, params.email],
     });
-
+    // Lot 01-B — Révoquer les sessions de l'utilisateur dont le rôle change
+    await db.execute({
+      sql: 'DELETE FROM refresh_tokens WHERE email = ?',
+      args: [params.email],
+    });
     await logAuditEvent({
       action: 'role_assigned',
       actorEmail: admin.email,

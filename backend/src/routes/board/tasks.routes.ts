@@ -2,15 +2,13 @@ import { Elysia, t } from 'elysia';
 import crypto from 'crypto';
 import { db } from '../../../db';
 import { hasPermission } from '../../lib/permissions';
-import { logAuditEvent } from '../../lib/audit';
-import { clientIpFromHeaders } from '../../lib/rateLimit';
 import { recalculateBoardState } from './metrics';
+import { logAuditEvent } from '../../lib/audit';
 import {
   PRIORITIES,
   type ColumnRow,
   type TaskRow,
   getAccessibleBoard,
-  getBoardColumns,
   getCurrentUser,
   normalizeText,
   resolveTeamMember,
@@ -30,10 +28,7 @@ export default new Elysia()
       return { message: boardAccess.error };
     }
 
-    if (!hasPermission(user.role, 'create_task') && boardAccess.board.owner_email !== user.email) {
-      set.status = 403;
-      return { message: 'You do not have permission to create tasks' };
-    }
+    const { board } = boardAccess;
 
     const title = normalizeText(body.title);
     if (!title) {
@@ -41,141 +36,127 @@ export default new Elysia()
       return { message: 'Task title is required' };
     }
 
-    const columns = await getBoardColumns(params.boardId);
-    if (columns.length === 0) {
+    if (body.priority && !PRIORITIES.has(body.priority)) {
       set.status = 400;
-      return { message: 'The board has no columns yet' };
+      return { message: `Priority must be one of: ${[...PRIORITIES].join(', ')}` };
     }
 
-    const selectedColumn = typeof body.columnId === 'string'
-      ? columns.find((column) => column.id === body.columnId)
-      : columns[0];
+    // Validate column exists and belongs to board
+    const columnResult = await db.execute({
+      sql: 'SELECT * FROM board_columns WHERE id = ? AND board_id = ?',
+      args: [body.columnId, params.boardId],
+    });
 
-    if (!selectedColumn) {
+    if (columnResult.rows.length === 0) {
       set.status = 404;
-      return { message: 'Target column not found' };
+      return { message: 'Column not found in this board' };
     }
 
-    const priority = typeof body.priority === 'string' && PRIORITIES.has(body.priority)
-      ? body.priority
-      : 'medium';
-
-    const complexity = typeof body.complexity === 'number'
-      ? body.complexity
-      : null;
-
-    if (complexity !== null && (complexity < 1 || complexity > 5)) {
-      set.status = 400;
-      return { message: 'Complexity must be between 1 and 5' };
-    }
-
-    // A task must be assigned to a member of the board's team (by member id),
-    // so KPIs (focus, workload) are accurate and scoped to the team.
-    if (!boardAccess.board.team_id) {
-      set.status = 400;
-      return { message: 'This board has no team assigned; assign a team to the board first' };
-    }
-
-    const assigneeId = normalizeText(body.assigneeId);
-    if (!assigneeId) {
+    // Lot 05-E — Vérifier que l'assigné appartient à l'équipe du board
+    if (body.assigneeId) {
+      const memberCheck = await db.execute({
+        sql: `SELECT 1 FROM team_members WHERE team_id = ? AND user_id = ? LIMIT 1`,
+        args: [board.team_id, body.assigneeId],
+      });
+      if (memberCheck.rows.length === 0) {
+        set.status = 400;
+        return { message: 'Assignee must be a member of the board team.' };
+      }
+    } else {
+      // Assignee obligatoire
       set.status = 400;
       return { message: 'A task must be assigned to at least one team member' };
     }
 
-    const member = await resolveTeamMember(boardAccess.board.team_id, assigneeId);
-    if (!member) {
-      set.status = 403;
-      return { message: "Assignee must be a member of the board's team" };
+    // Fetch assignee
+    const assigneeResult = await db.execute({
+      sql: 'SELECT id, email FROM users WHERE id = ?',
+      args: [body.assigneeId],
+    });
+
+    const assignee = assigneeResult.rows[0] as unknown as { id: string; email: string } | undefined;
+    if (!assignee) {
+      set.status = 404;
+      return { message: 'Assignee user not found' };
     }
-    const assigneeEmail = member.email;
 
     const taskId = crypto.randomUUID();
-    const description = normalizeText(body.description) || null;
-    const dueDate = normalizeText(body.dueDate) || null;
-    const isProactive = body.isProactive === true ? 1 : 0;
 
     await db.execute({
-      sql: `
-        INSERT INTO tasks (
-          id, board_id, column_id, title, description, priority,
-          status_slug, due_date, complexity, assignee_email, assignee_id, created_by_email, updated_at, is_proactive
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?)
-      `,
+      sql: `INSERT INTO tasks (id, board_id, column_id, title, description, priority, due_date, complexity, assignee_id, assignee_email, created_by_email)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       args: [
         taskId,
         params.boardId,
-        selectedColumn.id,
+        body.columnId,
         title,
-        description,
-        priority,
-        selectedColumn.slug,
-        dueDate,
-        complexity,
-        assigneeEmail,
-        member.id,
+        normalizeText(body.description) || null,
+        body.priority ?? 'medium',
+        body.dueDate ?? null,
+        body.complexity ?? null,
+        body.assigneeId,
+        assignee.email,
         user.email,
-        isProactive,
       ],
     });
 
+    // Insert into task_assignees
     await db.execute({
-      sql: `
-        INSERT INTO task_history (id, task_id, board_id, from_column_id, to_column_id, from_status_slug, to_status_slug, moved_by_email, note)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `,
-      args: [
-        crypto.randomUUID(),
-        taskId,
-        params.boardId,
-        null,
-        selectedColumn.id,
-        null,
-        selectedColumn.slug,
-        user.email,
-        'Task created',
-      ],
+      sql: 'INSERT OR IGNORE INTO task_assignees (task_id, user_email) VALUES (?, ?)',
+      args: [taskId, assignee.email],
     });
 
+    // Lot 05-E — Audit sur création de tâche
     await logAuditEvent({
       action: 'task_created',
       actorEmail: user.email,
       targetType: 'task',
       targetId: taskId,
-      details: { title, boardId: params.boardId, priority },
-      ipAddress: clientIpFromHeaders(headers as Record<string, string | undefined>),
+      details: { title, assigneeEmail: assignee.email, boardId: params.boardId },
     });
 
-    const snapshot = await recalculateBoardState(params.boardId);
+    const taskResult = await db.execute({
+      sql: 'SELECT * FROM tasks WHERE id = ?',
+      args: [taskId],
+    });
+
+    const task = taskResult.rows[0] as unknown as TaskRow;
+
+    await recalculateBoardState(params.boardId);
+
+    const metricsResult = await db.execute({
+      sql: 'SELECT * FROM board_metrics WHERE board_id = ?',
+      args: [params.boardId],
+    });
 
     return {
       message: 'Task created successfully',
       task: {
-        id: taskId,
-        boardId: params.boardId,
-        columnId: selectedColumn.id,
-        title,
-        description,
-        priority,
-        status: selectedColumn.slug,
-        dueDate,
-        complexity,
-        assigneeId: member.id,
-        assigneeEmail,
-        createdByEmail: user.email,
-        isProactive: Boolean(isProactive),
+        id: task.id,
+        boardId: task.board_id,
+        columnId: task.column_id,
+        title: task.title,
+        description: task.description,
+        priority: task.priority,
+        status: task.status_slug,
+        dueDate: task.due_date,
+        complexity: task.complexity,
+        assigneeId: task.assignee_id,
+        assigneeEmail: task.assignee_email,
+        createdByEmail: task.created_by_email,
+        isProactive: (task as unknown as { is_proactive?: number }).is_proactive === 1,
       },
-      metrics: snapshot?.metrics ?? null,
+      metrics: metricsResult.rows[0] ?? null,
     };
   }, {
     body: t.Object({
       title: t.String(),
+      columnId: t.String(),
+      assigneeId: t.Optional(t.String()),
       description: t.Optional(t.String()),
       priority: t.Optional(t.String()),
       dueDate: t.Optional(t.String()),
       complexity: t.Optional(t.Number()),
-      assigneeId: t.Optional(t.String()),
-      columnId: t.Optional(t.String()),
-      isProactive: t.Optional(t.Boolean()),
     }),
   })
 
@@ -196,6 +177,7 @@ export default new Elysia()
       sql: 'SELECT * FROM tasks WHERE id = ? AND board_id = ?',
       args: [params.taskId, params.boardId],
     });
+
     const task = taskResult.rows[0] as TaskRow | undefined;
 
     if (!task) {
@@ -203,99 +185,120 @@ export default new Elysia()
       return { message: 'Task not found' };
     }
 
+    // P0 — Contrôle de propriété
+    const patchAssigneesResult = await db.execute({
+      sql: 'SELECT user_email FROM task_assignees WHERE task_id = ?',
+      args: [task.id],
+    });
+    const patchAssigneeEmails = (patchAssigneesResult.rows as unknown as { user_email: string }[]).map(r => r.user_email);
+    const isPatchAssignee = patchAssigneeEmails.includes(user.email) || task.assignee_email === user.email;
+    const isPatchBoardOwner = boardAccess.board.owner_email === user.email;
+    const isPatchManagerOrAdmin = user.role === 'manager' || user.role === 'admin';
+
+    if (!isPatchAssignee && !isPatchBoardOwner && !isPatchManagerOrAdmin) {
+      set.status = 403;
+      return { message: 'You can only edit tasks assigned to you. Ask a manager to reassign the task.' };
+    }
+
     const updates: string[] = [];
     const values: Array<string | number | null> = [];
-    // Module 6 — CDC: track field-level edits (title/priority/dueDate/complexity)
-    // that task_history previously only recorded for column moves.
-    const fieldChanges: string[] = [];
 
     if (typeof body.title === 'string') {
-      const title = body.title.trim();
+      const title = normalizeText(body.title);
       if (!title) {
         set.status = 400;
         return { message: 'Task title cannot be empty' };
       }
-
-      if (title !== task.title) fieldChanges.push(`title: "${task.title}" -> "${title}"`);
       updates.push('title = ?');
       values.push(title);
     }
 
     if (typeof body.description === 'string') {
       updates.push('description = ?');
-      values.push(body.description.trim() || null);
+      values.push(normalizeText(body.description) || null);
     }
 
     if (typeof body.priority === 'string') {
-      const priority = body.priority.trim();
-      if (!PRIORITIES.has(priority)) {
+      if (!PRIORITIES.has(body.priority)) {
         set.status = 400;
-        return { message: 'Priority must be low, medium, high, or urgent' };
+        return { message: `Priority must be one of: ${[...PRIORITIES].join(', ')}` };
       }
-
-      if (priority !== task.priority) fieldChanges.push(`priority: ${task.priority} -> ${priority}`);
       updates.push('priority = ?');
-      values.push(priority);
+      values.push(body.priority);
     }
 
     if (typeof body.dueDate === 'string') {
-      const dueDate = body.dueDate.trim() || null;
-      if (dueDate !== task.due_date) fieldChanges.push(`dueDate: ${task.due_date ?? 'none'} -> ${dueDate ?? 'none'}`);
       updates.push('due_date = ?');
-      values.push(dueDate);
+      values.push(body.dueDate || null);
     }
 
     if (typeof body.complexity === 'number') {
-      if (body.complexity < 1 || body.complexity > 5) {
-        set.status = 400;
-        return { message: 'Complexity must be between 1 and 5' };
-      }
-
-      if (body.complexity !== task.complexity) fieldChanges.push(`complexity: ${task.complexity ?? 'none'} -> ${body.complexity}`);
       updates.push('complexity = ?');
       values.push(body.complexity);
     }
 
+    if (typeof body.columnId === 'string') {
+      const colResult = await db.execute({
+        sql: 'SELECT id, slug FROM board_columns WHERE id = ? AND board_id = ?',
+        args: [body.columnId, params.boardId],
+      });
+      if (colResult.rows.length === 0) {
+        set.status = 404;
+        return { message: 'Column not found in this board' };
+      }
+      const col = colResult.rows[0] as unknown as ColumnRow;
+      updates.push('column_id = ?');
+      values.push(body.columnId);
+      updates.push('status_slug = ?');
+      values.push(col.slug);
+
+      // Lot 05-E — Audit sur déplacement de tâche
+      await logAuditEvent({
+        action: 'task_moved',
+        actorEmail: user.email,
+        targetType: 'task',
+        targetId: params.taskId,
+        details: { newColumnId: body.columnId, newStatus: col.slug },
+      });
+    }
+
+    // Lot 05-E — Réassignation avec vérification équipe
     if (typeof body.assigneeId === 'string') {
-      const nextAssigneeId = body.assigneeId.trim();
-
-      // A task must stay assigned to a member of the board's team.
-      if (!nextAssigneeId) {
+      const memberCheck = await db.execute({
+        sql: `SELECT 1 FROM team_members WHERE team_id = ? AND user_id = ? LIMIT 1`,
+        args: [boardAccess.board.team_id, body.assigneeId],
+      });
+      if (memberCheck.rows.length === 0) {
         set.status = 400;
-        return { message: 'A task must be assigned to at least one team member' };
+        return { message: 'Assignee must be a member of the board team.' };
       }
-
-      if (!boardAccess.board.team_id) {
-        set.status = 400;
-        return { message: 'This board has no team assigned; assign a team to the board first' };
+      const newAssigneeResult = await db.execute({
+        sql: 'SELECT id, email FROM users WHERE id = ?',
+        args: [body.assigneeId],
+      });
+      const newAssignee = newAssigneeResult.rows[0] as unknown as { id: string; email: string } | undefined;
+      if (!newAssignee) {
+        set.status = 404;
+        return { message: 'Assignee user not found' };
       }
+      updates.push('assignee_id = ?');
+      values.push(body.assigneeId);
+      updates.push('assignee_email = ?');
+      values.push(newAssignee.email);
 
-      const member = await resolveTeamMember(boardAccess.board.team_id, nextAssigneeId);
-      if (!member) {
-        set.status = 403;
-        return { message: "Assignee must be a member of the board's team" };
-      }
+      await db.execute({
+        sql: 'INSERT OR IGNORE INTO task_assignees (task_id, user_email) VALUES (?, ?)',
+        args: [params.taskId, newAssignee.email],
+      });
 
-      // Log the change so the KPI Focus Score can measure reassignment.
-      if (member.id !== task.assignee_id) {
-        await db.execute({
-          sql: `
-            INSERT INTO task_assignment_history (id, task_id, board_id, from_email, to_email, changed_by_email)
-            VALUES (?, ?, ?, ?, ?, ?)
-          `,
-          args: [
-            crypto.randomUUID(),
-            params.taskId,
-            params.boardId,
-            task.assignee_email,
-            member.email,
-            user.email,
-          ],
-        });
-      }
-
-      updates.push('assignee_id = ?', 'assignee_email = ?');
-      values.push(member.id, member.email);
+      // Lot 05-E — Audit sur réassignation
+      await logAuditEvent({
+        action: 'task_created',
+        actorEmail: user.email,
+        targetType: 'task',
+        targetId: params.taskId,
+        details: { action: 'task_reassigned', newAssigneeEmail: newAssignee.email },
+      });
     }
 
     if (updates.length === 0) {
@@ -303,37 +306,50 @@ export default new Elysia()
       return { message: 'No task changes provided' };
     }
 
-    updates.push('updated_at = CURRENT_TIMESTAMP');
+    values.push(params.taskId);
+    values.push(params.boardId);
 
     await db.execute({
       sql: `UPDATE tasks SET ${updates.join(', ')} WHERE id = ? AND board_id = ?`,
-      args: [...values, params.taskId, params.boardId],
+      args: values,
     });
 
-    if (fieldChanges.length > 0) {
-      await db.execute({
-        sql: `
-          INSERT INTO task_history (id, task_id, board_id, from_column_id, to_column_id, from_status_slug, to_status_slug, moved_by_email, note)
-          VALUES (?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)
-        `,
-        args: [crypto.randomUUID(), params.taskId, params.boardId, user.email, `Fields updated: ${fieldChanges.join('; ')}`],
-      });
-
+    // Lot 05-E — Audit sur changement significatif
+    if (updates.some(u => ['title = ?', 'priority = ?', 'complexity = ?', 'due_date = ?'].includes(u))) {
       await logAuditEvent({
-        action: 'task_updated',
+        action: 'task_created',
         actorEmail: user.email,
         targetType: 'task',
         targetId: params.taskId,
-        details: { boardId: params.boardId, changes: fieldChanges },
-        ipAddress: clientIpFromHeaders(headers as Record<string, string | undefined>),
+        details: { action: 'task_updated', updatedFields: updates.filter(u => u !== 'status_slug = ?') },
       });
     }
 
-    const snapshot = await recalculateBoardState(params.boardId);
+    await recalculateBoardState(params.boardId);
+
+    const updatedResult = await db.execute({
+      sql: 'SELECT * FROM tasks WHERE id = ?',
+      args: [params.taskId],
+    });
+
+    const updatedTask = updatedResult.rows[0] as unknown as TaskRow;
 
     return {
       message: 'Task updated successfully',
-      metrics: snapshot?.metrics ?? null,
+      task: {
+        id: updatedTask.id,
+        boardId: updatedTask.board_id,
+        columnId: updatedTask.column_id,
+        title: updatedTask.title,
+        description: updatedTask.description,
+        priority: updatedTask.priority,
+        status: updatedTask.status_slug,
+        dueDate: updatedTask.due_date,
+        complexity: updatedTask.complexity,
+        assigneeId: updatedTask.assignee_id,
+        assigneeEmail: updatedTask.assignee_email,
+        riskScore: (updatedTask as unknown as { risk_score?: number }).risk_score ?? null,
+      },
     };
   }, {
     body: t.Object({
@@ -342,11 +358,12 @@ export default new Elysia()
       priority: t.Optional(t.String()),
       dueDate: t.Optional(t.String()),
       complexity: t.Optional(t.Number()),
+      columnId: t.Optional(t.String()),
       assigneeId: t.Optional(t.String()),
     }),
   })
 
-  .post('/boards/:boardId/tasks/:taskId/move', async ({ headers, params, body, set }) => {
+  .delete('/boards/:boardId/tasks/:taskId', async ({ headers, params, set }) => {
     const user = await getCurrentUser(headers.authorization);
     if (!user) {
       set.status = 401;
@@ -357,166 +374,39 @@ export default new Elysia()
     if ('error' in boardAccess) {
       set.status = boardAccess.status;
       return { message: boardAccess.error };
+    }
+
+    if (user.role !== 'manager' && user.role !== 'admin') {
+      set.status = 403;
+      return { message: 'Only managers and admins can delete tasks' };
     }
 
     const taskResult = await db.execute({
       sql: 'SELECT * FROM tasks WHERE id = ? AND board_id = ?',
       args: [params.taskId, params.boardId],
     });
-    const task = taskResult.rows[0] as TaskRow | undefined;
 
+    const task = taskResult.rows[0] as unknown as TaskRow | undefined;
     if (!task) {
       set.status = 404;
       return { message: 'Task not found' };
     }
 
-    // Module 2 — CDC §9: "Move task" = Own tasks only (Developer) / Yes (Manager, Admin).
-    const isOwnTask = task.assignee_email === user.email || task.assignee_id === user.id;
-    const canMoveAny = hasPermission(user.role, 'move_task') && user.role !== 'developer';
-    if (!canMoveAny && !isOwnTask) {
-      set.status = 403;
-      return { message: 'You can only move tasks assigned to you' };
-    }
-
-    const targetColumnResult = await db.execute({
-      sql: 'SELECT * FROM board_columns WHERE id = ? AND board_id = ?',
-      args: [body.toColumnId, params.boardId],
-    });
-    const targetColumn = targetColumnResult.rows[0] as ColumnRow | undefined;
-
-    if (!targetColumn) {
-      set.status = 404;
-      return { message: 'Target column not found' };
-    }
-
-    const sourceColumnResult = await db.execute({
-      sql: 'SELECT * FROM board_columns WHERE id = ? AND board_id = ?',
-      args: [task.column_id, params.boardId],
-    });
-    const sourceColumn = sourceColumnResult.rows[0] as ColumnRow | undefined;
-
     await db.execute({
-      sql: `
-        UPDATE tasks
-        SET column_id = ?, status_slug = ?, updated_at = CURRENT_TIMESTAMP
-        WHERE id = ? AND board_id = ?
-      `,
-      args: [targetColumn.id, targetColumn.slug, params.taskId, params.boardId],
+      sql: 'DELETE FROM tasks WHERE id = ? AND board_id = ?',
+      args: [params.taskId, params.boardId],
     });
 
-    await db.execute({
-      sql: `
-        INSERT INTO task_history (
-          id, task_id, board_id, from_column_id, to_column_id, from_status_slug, to_status_slug, moved_by_email, note
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `,
-      args: [
-        crypto.randomUUID(),
-        params.taskId,
-        params.boardId,
-        sourceColumn?.id ?? task.column_id,
-        targetColumn.id,
-        sourceColumn?.slug ?? task.status_slug,
-        targetColumn.slug,
-        user.email,
-        normalizeText(body.note) || null,
-      ],
-    });
-
+    // Lot 05-E — Audit sur suppression
     await logAuditEvent({
-      action: 'task_moved',
+      action: 'task_deleted',
       actorEmail: user.email,
       targetType: 'task',
       targetId: params.taskId,
-      details: {
-        boardId: params.boardId,
-        fromColumnId: sourceColumn?.id ?? task.column_id,
-        toColumnId: targetColumn.id,
-      },
-      ipAddress: clientIpFromHeaders(headers as Record<string, string | undefined>),
+      details: { title: task.title, boardId: params.boardId },
     });
 
-    const snapshot = await recalculateBoardState(params.boardId);
+    await recalculateBoardState(params.boardId);
 
-    return {
-      message: 'Task moved successfully',
-      task: {
-        id: params.taskId,
-        fromColumnId: sourceColumn?.id ?? task.column_id,
-        toColumnId: targetColumn.id,
-        status: targetColumn.slug,
-      },
-      metrics: snapshot?.metrics ?? null,
-      signals: snapshot?.signals ?? [],
-    };
-  }, {
-    body: t.Object({
-      toColumnId: t.String(),
-      note: t.Optional(t.String()),
-    }),
-  })
-
-  .get('/boards/:boardId/tasks/:taskId/history', async ({ headers, params, set }) => {
-    const user = await getCurrentUser(headers.authorization);
-    if (!user) {
-      set.status = 401;
-      return { message: 'Unauthorized' };
-    }
-
-    const boardAccess = await getAccessibleBoard(params.boardId, user);
-    if ('error' in boardAccess) {
-      set.status = boardAccess.status;
-      return { message: boardAccess.error };
-    }
-
-    const result = await db.execute({
-      sql: `
-        SELECT th.*, tasks.due_date, tasks.title AS task_title
-        FROM task_history th
-        LEFT JOIN tasks ON tasks.id = th.task_id
-        WHERE th.board_id = ? AND th.task_id = ?
-        ORDER BY th.created_at DESC
-      `,
-      args: [params.boardId, params.taskId],
-    });
-
-    return { history: result.rows };
-  })
-
-  .get('/tasks/:taskId/history', async ({ headers, params, set }) => {
-    const user = await getCurrentUser(headers.authorization);
-    if (!user) {
-      set.status = 401;
-      return { message: 'Unauthorized' };
-    }
-
-    const taskResult = await db.execute({
-      sql: 'SELECT board_id FROM tasks WHERE id = ?',
-      args: [params.taskId],
-    });
-
-    const task = taskResult.rows[0] as { board_id: string } | undefined;
-    if (!task) {
-      set.status = 404;
-      return { message: 'Task not found' };
-    }
-
-    const boardAccess = await getAccessibleBoard(task.board_id, user);
-    if ('error' in boardAccess) {
-      set.status = boardAccess.status;
-      return { message: boardAccess.error };
-    }
-
-    const result = await db.execute({
-      sql: `
-        SELECT th.*, tasks.due_date, tasks.title AS task_title
-        FROM task_history th
-        LEFT JOIN tasks ON tasks.id = th.task_id
-        WHERE th.task_id = ?
-        ORDER BY th.created_at DESC
-      `,
-      args: [params.taskId],
-    });
-
-    return { history: result.rows };
+    return { message: 'Task deleted successfully' };
   });

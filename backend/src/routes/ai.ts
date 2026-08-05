@@ -1,23 +1,4 @@
-/**
- * AI Engine — Module 8.
- *
- * TASK AI-01 — Recommendation Engine: pulls KPIs (Team Pulse + Focus Scores),
- * weak signals (Behavioral Engine) and project context for a team, runs the
- * rule engine, and persists every recommendation as a pending `ai_insights`
- * row.
- *
- * TASK AI-02 — Sprint Doctor: diagnoses one board (treated as the running
- * sprint) over a time window and stores its findings the same way.
- *
- * TASK AI-03 — Nibras Brain: interprets a team's delivery reality across all
- * of its boards — when delivery slows, it ranks competing explanations
- * before letting anyone blame the humans.
- *
- * The AI never applies anything itself — a manager must accept or dismiss
- * each insight (human validation is mandatory per spec).
- */
-
-import { Elysia, t } from 'elysia';
+﻿import { Elysia, t } from 'elysia';
 import crypto from 'crypto';
 import { db } from '../../db';
 import { verifyAuthToken } from '../lib/jwt';
@@ -25,14 +6,45 @@ import { hasPermission } from '../lib/permissions';
 import { detectReviewSaturation, detectSilentOverload } from '../lib/behavior';
 import { logAuditEvent } from '../lib/audit';
 import { clientIpFromHeaders } from '../lib/rateLimit';
+/**
+ * AI Engine â€” Module 8.
+ *
+ * TASK AI-01 â€” Recommendation Engine: pulls KPIs (Team Pulse + Focus Scores),
+ * weak signals (Behavioral Engine) and project context for a team, runs the
+ * rule engine, and persists every recommendation as a pending `ai_insights`
+ * row.
+ *
+ * TASK AI-02 â€” Sprint Doctor: diagnoses one board (treated as the running
+ * sprint) over a time window and stores its findings the same way.
+ *
+ * TASK AI-03 â€” Nibras Brain: interprets a team's delivery reality across all
+ * of its boards â€” when delivery slows, it ranks competing explanations
+ * before letting anyone blame the humans.
+ *
+ * The AI never applies anything itself â€” a manager must accept or dismiss
+ * each insight (human validation is mandatory per spec).
+ */
+
 import {
   computeTeamPulseForTeam,
   computeUserFocus,
   fetchBoardTasks,
   fetchBoardHistory,
-  getBoard,
-  canViewBoardKpis,
 } from './kpi';
+import { getBoard as getBoardShared } from './board/shared';
+
+async function getBoard(boardId: string) {
+  return getBoardShared(boardId);
+}
+
+async function canViewBoardKpis(boardId: string, user: { id: string; email: string; role: string | null }): Promise<boolean> {
+  const board = await getBoard(boardId);
+  if (!board) return false;
+  if (user.role === 'admin') return true;
+  if (board.owner_email === user.email) return true;
+  if (user.role === 'manager') return true;
+  return false;
+}
 import {
   generateRecommendations,
   diagnoseSprint,
@@ -41,11 +53,11 @@ import {
   type WeakSignalInput,
 } from '../lib/ai';
 
-// Formal AI kill switch (CDC: "mode IA désactivable"). Defaults to enabled
+// Formal AI kill switch (CDC: "mode IA dÃ©sactivable"). Defaults to enabled
 // so existing deployments without the env var set keep working; set
 // AI_ENABLED=false to stop new recommendations/diagnoses from being
 // generated. Reading and validating previously-generated insights (GET
-// /ai/insights, PATCH /ai/insights/:id) is intentionally NOT gated — turning
+// /ai/insights, PATCH /ai/insights/:id) is intentionally NOT gated â€” turning
 // generation off shouldn't hide a manager's existing review queue.
 function isAiEnabled(): boolean {
   return process.env.AI_ENABLED !== 'false';
@@ -196,7 +208,7 @@ const INSIGHT_COLUMNS =
   'id, scope, scope_id, type, severity, title, message, status, validated_by_email, validated_at, created_at';
 
 export default new Elysia()
-  // AI-01 — Generate contextual recommendations for a team.
+  // AI-01 â€” Generate contextual recommendations for a team.
   // Inputs (per spec): KPIs, weak signals, project context, historical patterns.
   .get('/ai/teams/:teamId/recommendations', async ({ headers, params, query, set }) => {
     const user = await getCurrentUser(headers.authorization);
@@ -241,7 +253,7 @@ export default new Elysia()
     return {
       teamId: params.teamId,
       windowDays: days,
-      // Spec: the AI never takes automatic decisions — a manager must
+      // Spec: the AI never takes automatic decisions â€” a manager must
       // accept or dismiss each insight via PATCH /ai/insights/:id.
       requiresHumanValidation: true,
       recommendations: insights,
@@ -252,7 +264,7 @@ export default new Elysia()
     query: t.Object({ days: t.Optional(t.String()) }),
   })
 
-  // AI-02 — Sprint Doctor: diagnose one board as the running sprint.
+  // AI-02 â€” Sprint Doctor: diagnose one board as the running sprint.
   // Detects: fragile sprint, unstable velocity, bottlenecks, overloaded
   // reviewers, delivery risks.
   .get('/ai/boards/:boardId/sprint-doctor', async ({ headers, params, query, set }) => {
@@ -288,7 +300,7 @@ export default new Elysia()
     const findings = await storeInsights('board', params.boardId, diagnosis.findings);
 
     // Persisted separately from ai_insights (which only keeps the findings
-    // that passed the rule engine) so the score itself has a trend history —
+    // that passed the rule engine) so the score itself has a trend history â€”
     // same snapshot pattern as kpi_snapshots/team_pulse.
     await storeSprintDoctorSnapshot(params.boardId, diagnosis.score, diagnosis.verdict, diagnosis.metrics);
 
@@ -305,9 +317,9 @@ export default new Elysia()
     query: t.Object({ days: t.Optional(t.String()) }),
   })
 
-  // AI-03 — Nibras Brain: interpret the team's delivery reality.
+  // AI-03 â€” Nibras Brain: interpret the team's delivery reality.
   // When delivery slows, ranks competing explanations (review overload,
-  // external validation delay, process instability, team capacity) —
+  // external validation delay, process instability, team capacity) â€”
   // context is interpreted before blaming humans.
   .get('/ai/teams/:teamId/brain', async ({ headers, params, query, set }) => {
     const user = await getCurrentUser(headers.authorization);
@@ -419,7 +431,7 @@ export default new Elysia()
     }),
   })
 
-  // Human validation step — a manager accepts or dismisses a recommendation.
+  // Human validation step â€” a manager accepts or dismisses a recommendation.
   .patch('/ai/insights/:id', async ({ headers, params, body, set }) => {
     const user = await getCurrentUser(headers.authorization);
     if (!user) {
@@ -478,3 +490,7 @@ export default new Elysia()
       action: t.Union([t.Literal('accept'), t.Literal('dismiss')]),
     }),
   });
+
+
+
+

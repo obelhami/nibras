@@ -1,4 +1,4 @@
-import { Elysia, t } from 'elysia';
+﻿import { Elysia, t } from 'elysia';
 import crypto from 'crypto';
 import { db } from '../../db';
 import { verifyAuthToken } from '../lib/jwt';
@@ -54,7 +54,7 @@ function sinceIso(days: number): string {
   return new Date(Date.now() - days * 24 * 3_600_000).toISOString();
 }
 
-/** Store KPI step — append the computed run so the dashboard can read trends. */
+/** Store KPI step â€” append the computed run so the dashboard can read trends. */
 async function storeSnapshot(
   scope: 'board' | 'team' | 'user',
   scopeId: string,
@@ -120,7 +120,7 @@ async function fetchBoardProactiveTasks(boardId: string): Promise<ProactiveTaskR
   return result.rows as unknown as ProactiveTaskRow[];
 }
 
-async function getBoard(boardId: string) {
+export async function getBoard(boardId: string) {
   const result = await db.execute({
     sql: 'SELECT id, owner_email, visibility, team_id FROM boards WHERE id = ?',
     args: [boardId],
@@ -148,21 +148,21 @@ async function isManagerOfTeam(teamId: string | null, userId: string): Promise<b
   return result.rows.length > 0;
 }
 
-async function canViewBoardKpis(
+export async function canViewBoardKpis(
   board: { owner_email: string; visibility: string; team_id: string | null },
   user: AuthUser,
 ): Promise<boolean> {
   if (user.role === 'admin') return true;
   if (board.owner_email === user.email) return true;
   if (board.visibility === 'public') return true;
-  // BR-07 : un manager ne voit les KPIs que des boards des équipes qu'il dirige.
+  // BR-07 : un manager ne voit les KPIs que des boards des Ã©quipes qu'il dirige.
   if (user.role === 'manager') return isManagerOfTeam(board.team_id, user.id);
   if (board.team_id) return isTeamMember(board.team_id, user.id);
   return false;
 }
 
 // BR-07 : un manager ne peut voir le Focus Score / SLI d'un utilisateur que
-// si cet utilisateur appartient à (au moins) une équipe que ce manager dirige.
+// si cet utilisateur appartient Ã  (au moins) une Ã©quipe que ce manager dirige.
 async function isManagerOfUserTeam(targetEmail: string, managerId: string): Promise<boolean> {
   const result = await db.execute({
     sql: `
@@ -179,7 +179,7 @@ async function isManagerOfUserTeam(targetEmail: string, managerId: string): Prom
 }
 
 export default new Elysia()
-  // KPI-01 — Operational KPIs for a board (ADT, VRR, ERR, Review Saturation).
+  // KPI-01 â€” Operational KPIs for a board (ADT, VRR, ERR, Review Saturation).
   .get('/kpi/boards/:boardId', async ({ headers, params, set }) => {
     const user = await getCurrentUser(headers.authorization);
     if (!user) {
@@ -209,7 +209,7 @@ export default new Elysia()
     return { boardId: params.boardId, kpis, generatedAt: new Date().toISOString() };
   })
 
-  // KPI-03bis (LDS Glossary) — CRT, ADR, PRR for a board.
+  // KPI-03bis (LDS Glossary) â€” CRT, ADR, PRR for a board.
   .get('/kpi/boards/:boardId/lds', async ({ headers, params, set }) => {
     const user = await getCurrentUser(headers.authorization);
     if (!user) {
@@ -244,7 +244,7 @@ export default new Elysia()
     return { boardId: params.boardId, lds, generatedAt: new Date().toISOString() };
   })
 
-  // Emotional KPIs (CDC §16) — Consistency, Deadline Safety, Bottleneck,
+  // Emotional KPIs (CDC Â§16) â€” Consistency, Deadline Safety, Bottleneck,
   // Blocked Time Ratio, Risk Velocity, Delivery Stability Index.
   .get('/kpi/boards/:boardId/emotional', async ({ headers, params, set }) => {
     const user = await getCurrentUser(headers.authorization);
@@ -275,7 +275,7 @@ export default new Elysia()
     return { boardId: params.boardId, emotional, generatedAt: new Date().toISOString() };
   })
 
-  // KPI-02 — Focus Score for a single user. Self, or manager/admin.
+  // KPI-02 â€” Focus Score for a single user. Self, or manager/admin.
   .get('/kpi/users/:email/focus', async ({ headers, params, query, set }) => {
     const user = await getCurrentUser(headers.authorization);
     if (!user) {
@@ -287,7 +287,7 @@ export default new Elysia()
     const isSelf = targetEmail === user.email;
     if (!isSelf) {
       // BR-07 : un manager ne voit le Focus Score que des membres des
-      // équipes qu'il dirige ; l'admin voit tout le monde.
+      // Ã©quipes qu'il dirige ; l'admin voit tout le monde.
       const allowed = user.role === 'admin'
         || (user.role === 'manager' && (await isManagerOfUserTeam(targetEmail, user.id)));
       if (!allowed) {
@@ -305,7 +305,7 @@ export default new Elysia()
     query: t.Object({ days: t.Optional(t.String()) }),
   })
 
-  // SLI (LDS Glossary) — Self Learning Index for a single user. Self, or manager/admin.
+  // SLI (LDS Glossary) â€” Self Learning Index for a single user. Self, or manager/admin.
   .get('/kpi/users/:email/sli', async ({ headers, params, set }) => {
     const user = await getCurrentUser(headers.authorization);
     if (!user) {
@@ -316,8 +316,8 @@ export default new Elysia()
     const targetEmail = decodeURIComponent(params.email);
     const isSelf = targetEmail === user.email;
     if (!isSelf) {
-      // BR-07 : même règle que pour le Focus Score — un manager ne voit le
-      // SLI que des membres des équipes qu'il dirige.
+      // BR-07 : mÃªme rÃ¨gle que pour le Focus Score â€” un manager ne voit le
+      // SLI que des membres des Ã©quipes qu'il dirige.
       const allowed = user.role === 'admin'
         || (user.role === 'manager' && (await isManagerOfUserTeam(targetEmail, user.id)));
       if (!allowed) {
@@ -345,7 +345,7 @@ export default new Elysia()
     return { email: targetEmail, sli, generatedAt: new Date().toISOString() };
   })
 
-  // KPI-03 — Team Pulse for a team. Members, or manager/admin.
+  // KPI-03 â€” Team Pulse for a team. Members, or manager/admin.
   .get('/kpi/teams/:teamId/pulse', async ({ headers, params, query, set }) => {
     const user = await getCurrentUser(headers.authorization);
     if (!user) {
@@ -359,8 +359,8 @@ export default new Elysia()
       return { message: 'Team not found' };
     }
 
-    // BR-07 : un manager ne voit ce team-scope que des équipes qu'il dirige ;
-    // les membres de l'équipe et l'admin y ont aussi accès.
+    // BR-07 : un manager ne voit ce team-scope que des Ã©quipes qu'il dirige ;
+    // les membres de l'Ã©quipe et l'admin y ont aussi accÃ¨s.
     const allowed = user.role === 'admin'
       || (user.role === 'manager' && (await isManagerOfTeam(params.teamId, user.id)))
       || (await isTeamMember(params.teamId, user.id));
@@ -378,7 +378,7 @@ export default new Elysia()
     query: t.Object({ days: t.Optional(t.String()) }),
   })
 
-  // Dashboard Visualization data — pulse + per-member focus for one team.
+  // Dashboard Visualization data â€” pulse + per-member focus for one team.
   .get('/kpi/teams/:teamId/dashboard', async ({ headers, params, query, set }) => {
     const user = await getCurrentUser(headers.authorization);
     if (!user) {
@@ -392,8 +392,8 @@ export default new Elysia()
       return { message: 'Team not found' };
     }
 
-    // BR-07 : un manager ne voit ce team-scope que des équipes qu'il dirige ;
-    // les membres de l'équipe et l'admin y ont aussi accès.
+    // BR-07 : un manager ne voit ce team-scope que des Ã©quipes qu'il dirige ;
+    // les membres de l'Ã©quipe et l'admin y ont aussi accÃ¨s.
     const allowed = user.role === 'admin'
       || (user.role === 'manager' && (await isManagerOfTeam(params.teamId, user.id)))
       || (await isTeamMember(params.teamId, user.id));
@@ -435,8 +435,8 @@ export default new Elysia()
     }
 
     // BR-07 : un manager ne peut consulter l'historique KPI que dans son
-    // périmètre (équipe qu'il dirige, board de cette équipe, ou membre de
-    // son équipe). L'admin voit tout ; un utilisateur voit toujours le sien.
+    // pÃ©rimÃ¨tre (Ã©quipe qu'il dirige, board de cette Ã©quipe, ou membre de
+    // son Ã©quipe). L'admin voit tout ; un utilisateur voit toujours le sien.
     if (user.role !== 'admin') {
       let allowed = false;
 
@@ -563,3 +563,7 @@ export async function computeTeamPulseForTeam(teamId: string, days: number) {
 
   return computeTeamPulse(tasks, history, memberCount, reassignments);
 }
+
+
+
+

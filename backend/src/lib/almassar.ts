@@ -157,16 +157,52 @@ export async function runAlMassarMigration() {
   console.log('✅ AL MASSAR migration applied');
 }
 
+/**
+ * Lot F — one trajectory reading per team per day.
+ *
+ * This used to append a row on every `GET /almassar/teams/:teamId`, so the
+ * trend curve the endpoint itself charts got denser the more often anyone
+ * looked at it. A same-day recompute now refreshes the existing reading.
+ */
 export async function storeTrajectorySnapshot(
   teamId: string,
   result: TrajectoryResult,
   metrics: Record<string, unknown>,
-) {
+): Promise<{ created: boolean; id: string }> {
+  const existing = await db.execute({
+    sql: `SELECT id FROM almassar_trajectories
+          WHERE team_id = ? AND date(generated_at) = date('now')
+          ORDER BY generated_at DESC LIMIT 1`,
+    args: [teamId],
+  });
+
+  const row = existing.rows[0] as unknown as { id: string } | undefined;
+
+  if (row) {
+    await db.execute({
+      sql: `UPDATE almassar_trajectories
+            SET status = ?, score = ?, trend = ?, confidence = ?, evidence = ?, metrics = ?, generated_at = CURRENT_TIMESTAMP
+            WHERE id = ?`,
+      args: [
+        result.status,
+        result.score,
+        result.trend,
+        result.confidence,
+        JSON.stringify(result.evidence),
+        JSON.stringify(metrics),
+        row.id,
+      ],
+    });
+
+    return { created: false, id: row.id };
+  }
+
+  const id = crypto.randomUUID();
   await db.execute({
     sql: `INSERT INTO almassar_trajectories (id, team_id, status, score, trend, confidence, evidence, metrics)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     args: [
-      crypto.randomUUID(),
+      id,
       teamId,
       result.status,
       result.score,
@@ -176,4 +212,6 @@ export async function storeTrajectorySnapshot(
       JSON.stringify(metrics),
     ],
   });
+
+  return { created: true, id };
 }

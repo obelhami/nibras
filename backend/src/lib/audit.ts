@@ -23,6 +23,9 @@ export type AuditAction =
   | 'board_created'
   | 'board_updated'
   | 'board_deleted'
+  // Lot D — retiring a board instead of deleting it is itself auditable.
+  | 'board_archived'
+  | 'board_unarchived'
   | 'column_created'
   | 'column_updated'
   | 'column_deleted'
@@ -34,6 +37,7 @@ export type AuditAction =
   | 'project_created'
   | 'project_updated'
   | 'project_deleted'
+  | 'project_team_detached'
   | 'trello_connected'
   | 'trello_disconnected'
   | 'ai_recommendation_validated'

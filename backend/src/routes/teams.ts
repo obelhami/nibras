@@ -7,6 +7,7 @@ import { parsePagination, buildPaginationMeta } from '../lib/pagination';
 import { normalizeText } from '../lib/validation';
 import { logAuditEvent } from '../lib/audit';
 import { clientIpFromHeaders } from '../lib/rateLimit';
+import { findActiveBoardsForTeam } from '../lib/relations';
 
 type AuthUser = {
   id: number | string;
@@ -262,6 +263,16 @@ export default new Elysia()
     // manager_id control
     if (!isTeamManager(team, user)) {
       return forbidden(set, 'Only the team manager or an admin can delete this team');
+    }
+
+    // Lot D — a team still carrying active boards cannot be dropped: those
+    // boards (and their tasks) would lose the team their assignment is scoped to.
+    const blockingBoards = await findActiveBoardsForTeam(params.teamId);
+    if (blockingBoards.length > 0) {
+      return conflict(
+        set,
+        `Cannot delete this team: ${blockingBoards.length} active board(s) belong to it. Archive or reassign them first.`,
+      );
     }
 
     await db.execute({ sql: 'DELETE FROM teams WHERE id = ?', args: [params.teamId] });

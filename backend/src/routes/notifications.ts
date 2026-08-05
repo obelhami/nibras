@@ -213,15 +213,31 @@ const notificationRoutes = new Elysia({ prefix: '/notifications' })
     if (user.role !== 'manager' && user.role !== 'admin')
       return forbidden(set, 'Only managers and admins can trigger overdue scan');
 
-    const result = await db.execute(`
-      SELECT t.id, t.title, t.due_date, ta.user_email as assignee_email
-      FROM tasks t
-      LEFT JOIN task_assignees ta ON ta.task_id = t.id
-      WHERE t.due_date IS NOT NULL
-        AND datetime(t.due_date) < datetime('now')
-        AND t.status_slug NOT IN ('done', 'closed', 'completed')
-      LIMIT 50
-    `);
+    // Lot G — the scan used to sweep every overdue task on the platform, so a
+    // manager of one team notified strangers. Restrict to the teams they
+    // actually manage; admin keeps the global scope.
+    //
+    // The recipient is resolved through the canonical assignment relation —
+    // `tasks.assignee_id` joined to `users` — because `assignee_email` (and
+    // `task_assignees`) can still hold the address of a previous assignee.
+    const scopedByManager = user.role !== 'admin';
+    const result = await db.execute({
+      sql: `
+        SELECT t.id, t.title, t.due_date, u.email AS assignee_email
+        FROM tasks t
+        JOIN boards b ON b.id = t.board_id
+        JOIN teams tm ON tm.id = b.team_id
+        JOIN users u ON u.id = t.assignee_id
+        WHERE t.due_date IS NOT NULL
+          AND datetime(t.due_date) < datetime('now')
+          AND t.status_slug NOT IN ('done', 'closed', 'completed')
+          AND b.archived_at IS NULL
+          AND (? = 0 OR tm.manager_id = ?)
+        ORDER BY t.due_date ASC
+        LIMIT 50
+      `,
+      args: [scopedByManager ? 1 : 0, user.id],
+    });
 
     let triggered = 0;
 
@@ -260,9 +276,17 @@ const notificationRoutes = new Elysia({ prefix: '/notifications' })
     if (user.role !== 'manager' && user.role !== 'admin')
       return forbidden(set, 'Only managers and admins can trigger review saturation scan');
 
+    // Lot G — same scope rule as the overdue trigger: the boards a manager is
+    // responsible for, not just the ones they happen to own. Admin sees all.
     const boardsResult = await db.execute({
-      sql: `SELECT id, title FROM boards WHERE owner_email = ?`,
-      args: [user.email],
+      sql: `
+        SELECT b.id, b.title
+        FROM boards b
+        LEFT JOIN teams tm ON tm.id = b.team_id
+        WHERE b.archived_at IS NULL
+          AND (? = 1 OR b.owner_email = ? OR tm.manager_id = ?)
+      `,
+      args: [user.role === 'admin' ? 1 : 0, user.email, user.id],
     });
 
     const SATURATION_THRESHOLD = 3;

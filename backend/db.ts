@@ -529,6 +529,30 @@ async function initDB() {
         // column already exists → ignore
     }
 
+    // Lot D — a board that still carries active work can no longer be deleted
+    // outright; it is archived instead. An archived board is exempt from the
+    // "every active board must have a linked project" rule.
+    try {
+        await db.execute(`
+            ALTER TABLE boards ADD COLUMN archived_at TEXT DEFAULT NULL
+        `);
+    } catch (_) {}
+
+    // Lot H — a Trello import must pick project + team *before* creating
+    // anything, so the destination project rides along with the connection
+    // from the very first OAuth step.
+    try {
+        await db.execute(`
+            ALTER TABLE trello_oauth_states ADD COLUMN project_id TEXT DEFAULT NULL
+        `);
+    } catch (_) {}
+
+    try {
+        await db.execute(`
+            ALTER TABLE trello_connections ADD COLUMN project_id TEXT DEFAULT NULL
+        `);
+    } catch (_) {}
+
     console.log("✅ Database initialized successfully");
 }
 

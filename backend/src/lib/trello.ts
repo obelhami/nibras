@@ -22,6 +22,9 @@ type TrelloOAuthStateRow = {
   state: string;
   user_email: string;
   team_id: string;
+  // Lot H — the destination project is chosen before the OAuth dance starts,
+  // so nothing can be imported without one.
+  project_id: string;
   request_token: string;
   request_token_secret: string;
   expires_at: string;
@@ -31,6 +34,7 @@ type TrelloConnectionRow = {
   id: string;
   user_email: string;
   team_id: string;
+  project_id: string | null;
   access_token: string | null;
   token_secret: string | null;
   trello_member_id: string | null;
@@ -374,74 +378,38 @@ async function ensureUniqueColumnSlug(boardId: string, preferredSlug: string, ex
   }
 }
 
-async function upsertTrelloUser(connectionId: string, member: TrelloMember) {
-  const existingByExternalId = await db.execute({
-    sql: 'SELECT id, username, email FROM users WHERE external_source = ? AND external_id = ? LIMIT 1',
-    args: ['trello', member.id],
-  });
-
-  const existingByEmail = member.emailAddress
-    ? await db.execute({
-      sql: 'SELECT id, username, email FROM users WHERE email = ? LIMIT 1',
-      args: [member.emailAddress],
-    })
-    : null;
-
-  const resolvedUsername = normalizeText(member.fullName) || normalizeText(member.username) || member.id;
-  const emailLocalPart = normalizeText(member.username)
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '') || member.id;
-  const resolvedEmail = normalizeText(member.emailAddress) || `${emailLocalPart}@trello.local`;
-
-  if (existingByExternalId.rows[0]) {
-    const user = existingByExternalId.rows[0] as unknown as TrelloUserRow;
-    await db.execute({
-      sql: `
-        UPDATE users SET username = ?, email = ?, picture = COALESCE(picture, NULL), external_source = 'trello', external_id = ?
-        WHERE id = ?
-      `,
-      args: [resolvedUsername, resolvedEmail, member.id, user.id],
-    });
-
-    return {
-      id: String(user.id),
-      email: resolvedEmail,
-      username: resolvedUsername,
-    };
+/**
+ * Lot H — map a Trello member onto a Nibras account, read-only.
+ *
+ * This used to create Nibras users from Trello payloads (verified, with a
+ * random password) and, worse, rewrite the username/email of any account whose
+ * address matched a Trello member — an external system could rename a real
+ * user. Identity now flows one way only: we *look up* an existing, verified
+ * member of the connection's team, and if there is no match the card keeps an
+ * external, unlinked assignee label.
+ */
+async function resolveNibrasMember(connection: TrelloConnectionRow, member: TrelloMember) {
+  const email = normalizeText(member.emailAddress);
+  if (!email) {
+    return null;
   }
 
-  if (existingByEmail?.rows[0]) {
-    const user = existingByEmail.rows[0] as unknown as TrelloUserRow;
-    await db.execute({
-      sql: 'UPDATE users SET username = ?, external_source = ?, external_id = ? WHERE id = ?',
-      args: [resolvedUsername, 'trello', member.id, user.id],
-    });
-
-    return {
-      id: String(user.id),
-      email: resolvedEmail,
-      username: resolvedUsername,
-    };
-  }
-
-  const id = crypto.randomUUID();
-  await db.execute({
+  const result = await db.execute({
     sql: `
-      INSERT INTO users (username, email, password, picture, is_verified, external_source, external_id)
-      VALUES (?, ?, ?, NULL, 1, 'trello', ?)
+      SELECT users.id, users.username, users.email
+      FROM users
+      JOIN team_members ON team_members.user_id = users.id
+      WHERE users.email = ?
+        AND users.is_verified = 1
+        AND team_members.team_id = ?
+      LIMIT 1
     `,
-    args: [resolvedUsername, resolvedEmail, crypto.randomBytes(32).toString('hex'), member.id],
+    args: [email, connection.team_id],
   });
 
-  const inserted = await db.execute({
-    sql: 'SELECT id, username, email FROM users WHERE email = ? LIMIT 1',
-    args: [resolvedEmail],
-  });
-
-  const row = inserted.rows[0] as TrelloUserRow | undefined;
+  const row = result.rows[0] as unknown as TrelloUserRow | undefined;
   if (!row) {
-    throw new Error('Failed to create Trello user mapping');
+    return null;
   }
 
   return {
@@ -449,6 +417,18 @@ async function upsertTrelloUser(connectionId: string, member: TrelloMember) {
     email: row.email,
     username: row.username,
   };
+}
+
+/**
+ * Display label for a Trello member we could not (or must not) link to a
+ * Nibras account. Kept out of the users table on purpose.
+ */
+function externalAssigneeLabel(member: TrelloMember) {
+  const email = normalizeText(member.emailAddress);
+  if (email) return email;
+
+  const handle = normalizeText(member.username) || member.id;
+  return `${handle}@trello.external`;
 }
 
 async function upsertMapping(params: {
@@ -507,6 +487,16 @@ async function upsertMapping(params: {
 }
 
 async function upsertBoard(connection: TrelloConnectionRow, board: TrelloBoard) {
+  // Lot H — an import must never produce a board without a project. The
+  // project was chosen at connect time; if it is missing the connection
+  // predates that rule and has to be reconnected rather than silently
+  // importing orphaned boards.
+  if (!connection.project_id) {
+    throw new Error(
+      'This Trello connection has no destination project. Reconnect it via POST /integrations/trello/connect with a projectId.',
+    );
+  }
+
   const existing = await db.execute({
     sql: 'SELECT id FROM boards WHERE external_source = ? AND external_id = ? LIMIT 1',
     args: ['trello', board.id],
@@ -521,10 +511,10 @@ async function upsertBoard(connection: TrelloConnectionRow, board: TrelloBoard) 
     await db.execute({
       sql: `
         UPDATE boards
-        SET title = ?, source = ?, external_source = 'trello', external_id = ?, visibility = ?, team_id = ?, owner_email = ?, sync_status = 'synced', sync_error = NULL, last_synced_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+        SET title = ?, source = ?, external_source = 'trello', external_id = ?, linked_project = ?, visibility = ?, team_id = ?, owner_email = ?, sync_status = 'synced', sync_error = NULL, last_synced_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
       `,
-      args: [title, source, board.id, visibility, connection.team_id, connection.user_email, row.id],
+      args: [title, source, board.id, connection.project_id, visibility, connection.team_id, connection.user_email, row.id],
     });
     return row.id;
   }
@@ -534,9 +524,9 @@ async function upsertBoard(connection: TrelloConnectionRow, board: TrelloBoard) 
     sql: `
       INSERT INTO boards
         (id, title, source, external_source, external_id, linked_project, visibility, team_id, owner_email, sync_status, last_synced_at)
-      VALUES (?, ?, ?, 'trello', ?, NULL, ?, ?, ?, 'synced', CURRENT_TIMESTAMP)
+      VALUES (?, ?, ?, 'trello', ?, ?, ?, ?, ?, 'synced', CURRENT_TIMESTAMP)
     `,
-    args: [boardId, title, source, board.id, visibility, connection.team_id, connection.user_email],
+    args: [boardId, title, source, board.id, connection.project_id, visibility, connection.team_id, connection.user_email],
   });
 
   return boardId;
@@ -618,8 +608,13 @@ async function upsertTask(params: {
   const tags = buildTags(labels);
   const assigneeMemberId = params.card.idMembers?.[0] ?? null;
   const assignee = assigneeMemberId ? params.membersById.get(assigneeMemberId) ?? null : null;
-  const assigneeEmail = assignee ? (normalizeText(assignee.emailAddress) || `${assignee.username?.trim() || assignee.id}@trello.local`) : null;
-  const assigneeId = assignee ? await resolveUserIdByMember(assignee) : null;
+
+  // Lot H — link only to an existing, verified member of the connection's
+  // team. Anyone else stays an external label with no assignee_id, so KPIs
+  // never attribute the work to a Nibras account that did not do it.
+  const linkedMember = assignee ? await resolveNibrasMember(params.connection, assignee) : null;
+  const assigneeEmail = linkedMember?.email ?? (assignee ? externalAssigneeLabel(assignee) : null);
+  const assigneeId = linkedMember?.id ?? null;
   const dueDate = params.card.due ? new Date(params.card.due).toISOString() : null;
 
   if (existing.rows[0]) {
@@ -694,11 +689,6 @@ async function upsertTask(params: {
   });
 
   return taskId;
-}
-
-async function resolveUserIdByMember(member: TrelloMember) {
-  const user = await upsertTrelloUser('trello', member);
-  return user.id;
 }
 
 async function syncConnection(connection: TrelloConnectionRow) {
@@ -928,7 +918,7 @@ export async function stopTrelloSyncWorker() {
   workerStarted = false;
 }
 
-export async function createTrelloConnectUrl(userEmail: string, teamId: string) {
+export async function createTrelloConnectUrl(userEmail: string, teamId: string, projectId: string) {
   if (!isConfigured()) {
     throw new Error('Trello OAuth is not configured');
   }
@@ -942,13 +932,14 @@ export async function createTrelloConnectUrl(userEmail: string, teamId: string) 
   await db.execute({
     sql: `
       INSERT INTO trello_oauth_states
-        (state, user_email, team_id, request_token, request_token_secret, expires_at)
-      VALUES (?, ?, ?, ?, ?, ?)
+        (state, user_email, team_id, project_id, request_token, request_token_secret, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
     `,
     args: [
       state,
       userEmail,
       teamId,
+      projectId,
       requestToken.oauthToken,
       requestToken.oauthTokenSecret,
       expiresAt.toISOString(),
@@ -1011,7 +1002,7 @@ export async function completeTrelloOAuth(params: { oauthToken: string; verifier
     await db.execute({
       sql: `
         UPDATE trello_connections
-        SET access_token = ?, token_secret = ?, trello_member_id = ?, trello_member_name = ?, status = 'active', last_error = NULL, next_sync_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+        SET access_token = ?, token_secret = ?, trello_member_id = ?, trello_member_name = ?, project_id = ?, status = 'active', last_error = NULL, next_sync_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
       `,
       args: [
@@ -1019,6 +1010,7 @@ export async function completeTrelloOAuth(params: { oauthToken: string; verifier
         encryptSecret(accessToken.oauthTokenSecret),
         accessToken.memberId,
         normalizeText(member.fullName) || normalizeText(member.username) || 'Trello member',
+        stateRow.project_id,
         row.id,
       ],
     });
@@ -1030,7 +1022,7 @@ export async function completeTrelloOAuth(params: { oauthToken: string; verifier
       actorEmail: stateRow.user_email,
       targetType: 'trello_connection',
       targetId: row.id,
-      details: { teamId: stateRow.team_id, reconnected: true },
+      details: { teamId: stateRow.team_id, projectId: stateRow.project_id, reconnected: true },
     });
 
     return {
@@ -1043,13 +1035,14 @@ export async function completeTrelloOAuth(params: { oauthToken: string; verifier
   await db.execute({
     sql: `
       INSERT INTO trello_connections
-        (id, user_email, team_id, access_token, token_secret, trello_member_id, trello_member_name, status, next_sync_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'active', CURRENT_TIMESTAMP)
+        (id, user_email, team_id, project_id, access_token, token_secret, trello_member_id, trello_member_name, status, next_sync_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', CURRENT_TIMESTAMP)
     `,
     args: [
       connectionId,
       stateRow.user_email,
       stateRow.team_id,
+      stateRow.project_id,
       encryptSecret(accessToken.oauthToken),
       encryptSecret(accessToken.oauthTokenSecret),
       accessToken.memberId,
@@ -1064,7 +1057,7 @@ export async function completeTrelloOAuth(params: { oauthToken: string; verifier
     actorEmail: stateRow.user_email,
     targetType: 'trello_connection',
     targetId: connectionId,
-    details: { teamId: stateRow.team_id, reconnected: false },
+    details: { teamId: stateRow.team_id, projectId: stateRow.project_id, reconnected: false },
   });
 
   return {
@@ -1134,6 +1127,18 @@ export async function getTrelloStatus(userEmail: string) {
 }
 
 export async function disconnectTrelloConnection(connectionId: string, userEmail: string) {
+  // Lot H — the UPDATE below was already scoped by user_email, but the job
+  // DELETE was not: passing somebody else's connectionId wiped their queued
+  // sync jobs. Establish ownership once, up front, and fail closed.
+  const owned = await db.execute({
+    sql: 'SELECT id FROM trello_connections WHERE id = ? AND user_email = ? LIMIT 1',
+    args: [connectionId, userEmail],
+  });
+
+  if (!owned.rows[0]) {
+    throw new Error('Trello connection not found');
+  }
+
   await db.execute({
     sql: `
       UPDATE trello_connections
@@ -1144,8 +1149,12 @@ export async function disconnectTrelloConnection(connectionId: string, userEmail
   });
 
   await db.execute({
-    sql: `DELETE FROM trello_sync_jobs WHERE connection_id = ?`,
-    args: [connectionId],
+    sql: `
+      DELETE FROM trello_sync_jobs
+      WHERE connection_id = ?
+        AND connection_id IN (SELECT id FROM trello_connections WHERE user_email = ?)
+    `,
+    args: [connectionId, userEmail],
   });
 
   await logAuditEvent({

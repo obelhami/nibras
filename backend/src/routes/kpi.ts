@@ -2,6 +2,8 @@ import { Elysia, t } from 'elysia';
 import crypto from 'crypto';
 import { db } from '../../db';
 import { verifyAuthToken } from '../lib/jwt';
+import { assessConfidence, persistKpiSnapshot } from '../lib/snapshots';
+import { assertSelfOrManagerScope, assertTeamScope } from '../lib/scope';
 import {
   computeOperationalKpis,
   computeFocusScore,
@@ -54,18 +56,36 @@ function sinceIso(days: number): string {
   return new Date(Date.now() - days * 24 * 3_600_000).toISOString();
 }
 
-/** Store KPI step — append the computed run so the dashboard can read trends. */
+/**
+ * Lot F — below these sample sizes a KPI is an indication, not a measurement.
+ * Reads carry the verdict so a dashboard can label the value instead of
+ * presenting a two-task average as a reliable indicator.
+ */
+const MIN_TASKS_FOR_BOARD_KPIS = 5;
+const MIN_MOVES_FOR_FLOW_KPIS = 5;
+const MIN_COMPLETED_FOR_USER_KPIS = 3;
+
+export type KpiType =
+  | 'operational'
+  | 'focus_score'
+  | 'team_pulse'
+  | 'lds'
+  | 'emotional'
+  | 'self_learning';
+
+/**
+ * Lot F — persisting a KPI run is now an explicit act, not a side effect of
+ * reading one. Every GET below computes and returns; only the POST
+ * `/recompute` actions (and task mutations, via the board metrics path) reach
+ * for this, and it keeps a single row per scope + type + day.
+ */
 async function storeSnapshot(
   scope: 'board' | 'team' | 'user',
   scopeId: string,
-  kpiType: 'operational' | 'focus_score' | 'team_pulse' | 'lds' | 'emotional' | 'self_learning',
+  kpiType: KpiType,
   payload: unknown,
 ) {
-  await db.execute({
-    sql: `INSERT INTO kpi_snapshots (id, scope, scope_id, kpi_type, payload)
-          VALUES (?, ?, ?, ?, ?)`,
-    args: [crypto.randomUUID(), scope, scopeId, kpiType, JSON.stringify(payload)],
-  });
+  return persistKpiSnapshot({ scope, scopeId, kpiType, payload });
 }
 
 // ---------- Aggregation Engine: fetch rows for a board ----------
@@ -120,7 +140,7 @@ async function fetchBoardProactiveTasks(boardId: string): Promise<ProactiveTaskR
   return result.rows as unknown as ProactiveTaskRow[];
 }
 
-async function getBoard(boardId: string) {
+export async function getBoard(boardId: string) {
   const result = await db.execute({
     sql: 'SELECT id, owner_email, visibility, team_id FROM boards WHERE id = ?',
     args: [boardId],
@@ -148,7 +168,7 @@ async function isManagerOfTeam(teamId: string | null, userId: string): Promise<b
   return result.rows.length > 0;
 }
 
-async function canViewBoardKpis(
+export async function canViewBoardKpis(
   board: { owner_email: string; visibility: string; team_id: string | null },
   user: AuthUser,
 ): Promise<boolean> {
@@ -204,9 +224,14 @@ export default new Elysia()
     ]);
 
     const kpis = computeOperationalKpis(tasks, history);
-    await storeSnapshot('board', params.boardId, 'operational', kpis);
 
-    return { boardId: params.boardId, kpis, generatedAt: new Date().toISOString() };
+    return {
+      boardId: params.boardId,
+      kpis,
+      // Lot F — say out loud when the window is too thin to trust.
+      confidence: assessConfidence(tasks.length, MIN_TASKS_FOR_BOARD_KPIS, 'tasks'),
+      generatedAt: new Date().toISOString(),
+    };
   })
 
   // KPI-03bis (LDS Glossary) — CRT, ADR, PRR for a board.
@@ -239,9 +264,13 @@ export default new Elysia()
       adr: computeADR(history, comments),
       prr: computePRR(proactiveTasks),
     };
-    await storeSnapshot('board', params.boardId, 'lds', lds);
 
-    return { boardId: params.boardId, lds, generatedAt: new Date().toISOString() };
+    return {
+      boardId: params.boardId,
+      lds,
+      confidence: assessConfidence(history.length, MIN_MOVES_FOR_FLOW_KPIS, 'task movements'),
+      generatedAt: new Date().toISOString(),
+    };
   })
 
   // Emotional KPIs (CDC §16) — Consistency, Deadline Safety, Bottleneck,
@@ -270,9 +299,13 @@ export default new Elysia()
     ]);
 
     const emotional = computeEmotionalKpis(tasks, history);
-    await storeSnapshot('board', params.boardId, 'emotional', emotional);
 
-    return { boardId: params.boardId, emotional, generatedAt: new Date().toISOString() };
+    return {
+      boardId: params.boardId,
+      emotional,
+      confidence: assessConfidence(tasks.length, MIN_TASKS_FOR_BOARD_KPIS, 'tasks'),
+      generatedAt: new Date().toISOString(),
+    };
   })
 
   // KPI-02 — Focus Score for a single user. Self, or manager/admin.
@@ -298,7 +331,6 @@ export default new Elysia()
 
     const days = Number(query.days) > 0 ? Number(query.days) : 30;
     const focus = await computeUserFocus(targetEmail, days);
-    await storeSnapshot('user', targetEmail, 'focus_score', focus);
 
     return { windowDays: days, focus, generatedAt: new Date().toISOString() };
   }, {
@@ -340,9 +372,13 @@ export default new Elysia()
       Array<{ taskId: string; createdAt: string; doneAt: string }>;
 
     const sli = computeSLI(completedTasks);
-    await storeSnapshot('user', targetEmail, 'self_learning', sli);
 
-    return { email: targetEmail, sli, generatedAt: new Date().toISOString() };
+    return {
+      email: targetEmail,
+      sli,
+      confidence: assessConfidence(completedTasks.length, MIN_COMPLETED_FOR_USER_KPIS, 'completed tasks'),
+      generatedAt: new Date().toISOString(),
+    };
   })
 
   // KPI-03 — Team Pulse for a team. Members, or manager/admin.
@@ -371,7 +407,6 @@ export default new Elysia()
 
     const days = Number(query.days) > 0 ? Number(query.days) : 30;
     const pulse = await computeTeamPulseForTeam(params.teamId, days);
-    await storeSnapshot('team', params.teamId, 'team_pulse', pulse);
 
     return { teamId: params.teamId, windowDays: days, pulse, generatedAt: new Date().toISOString() };
   }, {
@@ -386,20 +421,13 @@ export default new Elysia()
       return { message: 'Unauthorized' };
     }
 
-    const team = await db.execute({ sql: 'SELECT id, name FROM teams WHERE id = ?', args: [params.teamId] });
-    if (team.rows.length === 0) {
-      set.status = 404;
-      return { message: 'Team not found' };
-    }
-
-    // BR-07 : un manager ne voit ce team-scope que des équipes qu'il dirige ;
-    // les membres de l'équipe et l'admin y ont aussi accès.
-    const allowed = user.role === 'admin'
-      || (user.role === 'manager' && (await isManagerOfTeam(params.teamId, user.id)))
-      || (await isTeamMember(params.teamId, user.id));
-    if (!allowed) {
-      set.status = 403;
-      return { message: 'Forbidden' };
+    // Lot C — this endpoint lists a focus score per named member, which is
+    // exactly the "donnée collective nominative" a developer must not receive.
+    // Team Pulse next door stays open to members because it is aggregated.
+    const denial = await assertTeamScope(params.teamId, user, { collective: true });
+    if (denial) {
+      set.status = denial.status;
+      return { message: denial.message };
     }
 
     const days = Number(query.days) > 0 ? Number(query.days) : 30;
@@ -420,6 +448,127 @@ export default new Elysia()
       windowDays: days,
       pulse,
       focusScores,
+      generatedAt: new Date().toISOString(),
+    };
+  }, {
+    query: t.Object({ days: t.Optional(t.String()) }),
+  })
+
+  // ── Lot F — explicit recompute actions ────────────────────────────────────
+  // The snapshots the GETs above used to write on every read now come from
+  // here: a deliberate action, deduped to one row per scope + type + day.
+
+  .post('/kpi/boards/:boardId/recompute', async ({ headers, params, set }) => {
+    const user = await getCurrentUser(headers.authorization);
+    if (!user) {
+      set.status = 401;
+      return { message: 'Unauthorized' };
+    }
+
+    const board = await getBoard(params.boardId);
+    if (!board) {
+      set.status = 404;
+      return { message: 'Board not found' };
+    }
+
+    // Reading a board KPI is open to its team; persisting a run is a
+    // manager/admin decision.
+    if (!(await canViewBoardKpis(board, user)) || user.role === 'developer') {
+      set.status = 403;
+      return { message: 'Only the responsible manager or an admin can record a KPI snapshot' };
+    }
+
+    const [tasks, history, comments, proactiveTasks] = await Promise.all([
+      fetchBoardTasks(params.boardId),
+      fetchBoardHistory(params.boardId),
+      fetchBoardComments(params.boardId),
+      fetchBoardProactiveTasks(params.boardId),
+    ]);
+
+    const kpis = computeOperationalKpis(tasks, history);
+    const lds = {
+      crtHours: computeCRT(history),
+      adr: computeADR(history, comments),
+      prr: computePRR(proactiveTasks),
+    };
+    const emotional = computeEmotionalKpis(tasks, history);
+
+    const results = await Promise.all([
+      storeSnapshot('board', params.boardId, 'operational', kpis),
+      storeSnapshot('board', params.boardId, 'lds', lds),
+      storeSnapshot('board', params.boardId, 'emotional', emotional),
+    ]);
+
+    return {
+      boardId: params.boardId,
+      recorded: results.map((result, index) => ({
+        kpiType: (['operational', 'lds', 'emotional'] as const)[index],
+        created: result.created,
+      })),
+      confidence: assessConfidence(tasks.length, MIN_TASKS_FOR_BOARD_KPIS, 'tasks'),
+      generatedAt: new Date().toISOString(),
+    };
+  })
+
+  .post('/kpi/teams/:teamId/recompute', async ({ headers, params, query, set }) => {
+    const user = await getCurrentUser(headers.authorization);
+    if (!user) {
+      set.status = 401;
+      return { message: 'Unauthorized' };
+    }
+
+    const team = await db.execute({ sql: 'SELECT id FROM teams WHERE id = ?', args: [params.teamId] });
+    if (team.rows.length === 0) {
+      set.status = 404;
+      return { message: 'Team not found' };
+    }
+
+    const allowed = user.role === 'admin'
+      || (user.role === 'manager' && (await isManagerOfTeam(params.teamId, user.id)));
+    if (!allowed) {
+      set.status = 403;
+      return { message: 'Only the responsible manager or an admin can record a KPI snapshot' };
+    }
+
+    const days = Number(query.days) > 0 ? Number(query.days) : 30;
+    const pulse = await computeTeamPulseForTeam(params.teamId, days);
+    const result = await storeSnapshot('team', params.teamId, 'team_pulse', pulse);
+
+    return {
+      teamId: params.teamId,
+      windowDays: days,
+      recorded: [{ kpiType: 'team_pulse', created: result.created }],
+      pulse,
+      generatedAt: new Date().toISOString(),
+    };
+  }, {
+    query: t.Object({ days: t.Optional(t.String()) }),
+  })
+
+  .post('/kpi/users/:email/recompute', async ({ headers, params, query, set }) => {
+    const user = await getCurrentUser(headers.authorization);
+    if (!user) {
+      set.status = 401;
+      return { message: 'Unauthorized' };
+    }
+
+    const targetEmail = decodeURIComponent(params.email);
+    const allowed = user.role === 'admin'
+      || (user.role === 'manager' && (await isManagerOfUserTeam(targetEmail, user.id)));
+    if (!allowed) {
+      set.status = 403;
+      return { message: 'Only the responsible manager or an admin can record a KPI snapshot' };
+    }
+
+    const days = Number(query.days) > 0 ? Number(query.days) : 30;
+    const focus = await computeUserFocus(targetEmail, days);
+    const result = await storeSnapshot('user', targetEmail, 'focus_score', focus);
+
+    return {
+      email: targetEmail,
+      windowDays: days,
+      recorded: [{ kpiType: 'focus_score', created: result.created }],
+      focus,
       generatedAt: new Date().toISOString(),
     };
   }, {

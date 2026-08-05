@@ -14,6 +14,7 @@ import { computeEmotionalKpis, type KpiTaskRow, type KpiHistoryRow } from '../li
 import { computeTeamPulseForTeam } from './kpi';
 import { detectSilentOverload } from '../lib/behavior';
 import { computeTrajectory, storeTrajectorySnapshot } from '../lib/almassar';
+import { assertTeamScope } from '../lib/scope';
 
 type AuthUser = {
   id: string;
@@ -42,29 +43,6 @@ async function getCurrentUser(authorization: string | undefined): Promise<AuthUs
     username: row.username,
     role: row.role ?? (typeof payload.role === 'string' ? payload.role : null),
   };
-}
-
-async function isTeamMember(teamId: string, userId: string): Promise<boolean> {
-  const result = await db.execute({
-    sql: 'SELECT 1 FROM team_members WHERE team_id = ? AND user_id = ? LIMIT 1',
-    args: [teamId, userId],
-  });
-  return result.rows.length > 0;
-}
-
-// BR-07 : "A Manager only sees teams or projects under responsibility."
-async function isManagerOfTeam(teamId: string, userId: string): Promise<boolean> {
-  const result = await db.execute({
-    sql: 'SELECT 1 FROM teams WHERE id = ? AND manager_id = ? LIMIT 1',
-    args: [teamId, userId],
-  });
-  return result.rows.length > 0;
-}
-
-async function canViewTeamTrajectory(teamId: string, user: AuthUser): Promise<boolean> {
-  if (user.role === 'admin') return true;
-  if (user.role === 'manager' && (await isManagerOfTeam(teamId, user.id))) return true;
-  return isTeamMember(teamId, user.id);
 }
 
 /** Aggregates emotional KPIs across every board owned by the team. */
@@ -153,24 +131,53 @@ export default new Elysia()
       return { message: 'Unauthorized' };
     }
 
-    const team = await db.execute({ sql: 'SELECT id FROM teams WHERE id = ?', args: [params.teamId] });
-    if (team.rows.length === 0) {
-      set.status = 404;
-      return { message: 'Team not found' };
+    // Lot C — a trajectory reading is aggregated, not nominative, so team
+    // members keep access; the guard still checks they belong to *this* team.
+    const denial = await assertTeamScope(params.teamId, user);
+    if (denial) {
+      set.status = denial.status;
+      return { message: denial.message };
     }
 
-    if (!(await canViewTeamTrajectory(params.teamId, user))) {
-      set.status = 403;
-      return { message: 'Forbidden' };
-    }
-
+    // Lot F — reading a trajectory no longer records one. Use
+    // POST /almassar/teams/:teamId/recompute to add a point to the curve.
     const { result, metrics } = await computeTeamTrajectory(params.teamId);
-    await storeTrajectorySnapshot(params.teamId, result, metrics);
 
     return {
       teamId: params.teamId,
       trajectory: result,
       metrics,
+      persisted: false,
+      generatedAt: new Date().toISOString(),
+    };
+  })
+
+  // Explicit recompute — the only path that writes a trajectory reading, and
+  // it keeps one reading per team per day.
+  .post('/almassar/teams/:teamId/recompute', async ({ headers, params, set }) => {
+    const user = await getCurrentUser(headers.authorization);
+    if (!user) {
+      set.status = 401;
+      return { message: 'Unauthorized' };
+    }
+
+    // Recording a team-wide reading is a manager/admin act — a member may read
+    // the trajectory but not pin one into the team's history.
+    const denial = await assertTeamScope(params.teamId, user, { collective: true });
+    if (denial) {
+      set.status = denial.status;
+      return { message: denial.message };
+    }
+
+    const { result, metrics } = await computeTeamTrajectory(params.teamId);
+    const stored = await storeTrajectorySnapshot(params.teamId, result, metrics);
+
+    return {
+      teamId: params.teamId,
+      trajectory: result,
+      metrics,
+      persisted: true,
+      created: stored.created,
       generatedAt: new Date().toISOString(),
     };
   })
@@ -183,15 +190,12 @@ export default new Elysia()
       return { message: 'Unauthorized' };
     }
 
-    const team = await db.execute({ sql: 'SELECT id FROM teams WHERE id = ?', args: [params.teamId] });
-    if (team.rows.length === 0) {
-      set.status = 404;
-      return { message: 'Team not found' };
-    }
-
-    if (!(await canViewTeamTrajectory(params.teamId, user))) {
-      set.status = 403;
-      return { message: 'Forbidden' };
+    // Lot C — a trajectory reading is aggregated, not nominative, so team
+    // members keep access; the guard still checks they belong to *this* team.
+    const denial = await assertTeamScope(params.teamId, user);
+    if (denial) {
+      set.status = denial.status;
+      return { message: denial.message };
     }
 
     const limit = Number(query.limit) > 0 ? Math.min(Number(query.limit), 200) : 50;

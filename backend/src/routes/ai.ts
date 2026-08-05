@@ -18,7 +18,6 @@
  */
 
 import { Elysia, t } from 'elysia';
-import crypto from 'crypto';
 import { db } from '../../db';
 import { verifyAuthToken } from '../lib/jwt';
 import { hasPermission } from '../lib/permissions';
@@ -40,6 +39,14 @@ import {
   type AiRecommendation,
   type WeakSignalInput,
 } from '../lib/ai';
+import { assessConfidence, persistInsights, persistKpiSnapshot } from '../lib/snapshots';
+import { assertBoardScope, assertTeamScope } from '../lib/scope';
+
+/**
+ * Lot F — a sprint diagnosed on a handful of tasks is a guess. Reads carry
+ * the verdict so the UI can mark it instead of presenting it as certain.
+ */
+const MIN_TASKS_FOR_DIAGNOSIS = 5;
 
 // Formal AI kill switch (CDC: "mode IA désactivable"). Defaults to enabled
 // so existing deployments without the env var set keep working; set
@@ -81,14 +88,6 @@ async function getCurrentUser(authorization: string | undefined): Promise<AuthUs
     username: row.username,
     role: row.role ?? (typeof payload.role === 'string' ? payload.role : null),
   };
-}
-
-async function isTeamMember(teamId: string, userId: string): Promise<boolean> {
-  const result = await db.execute({
-    sql: 'SELECT 1 FROM team_members WHERE team_id = ? AND user_id = ? LIMIT 1',
-    args: [teamId, userId],
-  });
-  return result.rows.length > 0;
 }
 
 async function getTeamMembers(teamId: string): Promise<Array<{ id: string; email: string }>> {
@@ -144,38 +143,45 @@ async function collectWeakSignals(
   };
 }
 
-/** Append a Sprint Doctor run so the score can be charted over time (kpi_snapshots, like team_pulse). */
+/**
+ * Lot F — record a Sprint Doctor run so the score can be charted over time.
+ * One row per board per day: re-running the diagnosis refreshes it instead of
+ * inflating the trend it feeds.
+ */
 async function storeSprintDoctorSnapshot(
   boardId: string,
   score: number,
   verdict: string,
   metrics: unknown,
 ) {
-  await db.execute({
-    sql: `INSERT INTO kpi_snapshots (id, scope, scope_id, kpi_type, payload)
-          VALUES (?, ?, ?, 'sprint_doctor', ?)`,
-    args: [crypto.randomUUID(), 'board', boardId, JSON.stringify({ score, verdict, metrics })],
+  await persistKpiSnapshot({
+    scope: 'board',
+    scopeId: boardId,
+    kpiType: 'sprint_doctor',
+    payload: { score, verdict, metrics },
   });
 }
 
-/** Persist each recommendation as a pending insight and return the stored rows. */
+/**
+ * Lot F — persist recommendations, deduped by scope + type + day. Findings a
+ * manager already accepted or dismissed are never resurrected as new pending
+ * rows by a later run.
+ */
 async function storeInsights(
   scope: 'team' | 'board',
   scopeId: string,
   recommendations: AiRecommendation[],
 ) {
-  return Promise.all(
-    recommendations.map(async (rec) => {
-      const id = crypto.randomUUID();
-      await db.execute({
-        sql: `INSERT INTO ai_insights
-                (id, scope, scope_id, type, severity, title, message)
-              VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        args: [id, scope, scopeId, rec.type, rec.severity, rec.title, rec.message],
-      });
-      return { id, status: 'pending' as const, ...rec };
-    }),
-  );
+  return persistInsights(scope, scopeId, recommendations);
+}
+
+/**
+ * Lot F — what a GET returns: the same recommendations, computed live, with no
+ * database row behind them yet. `id` is null precisely because nothing was
+ * stored: a manager validates a finding only after an explicit POST.
+ */
+function previewInsights(recommendations: AiRecommendation[]) {
+  return recommendations.map((rec) => ({ id: null, status: 'preview' as const, ...rec }));
 }
 
 type InsightRow = {
@@ -195,6 +201,81 @@ type InsightRow = {
 const INSIGHT_COLUMNS =
   'id, scope, scope_id, type, severity, title, message, status, validated_by_email, validated_at, created_at';
 
+/**
+ * Lot C — an insight inherits the scope of what it describes. Reading or
+ * validating one used to need only the manager role, so any manager could
+ * work another team's review queue by passing its scopeId.
+ */
+async function assertInsightScope(scope: string, scopeId: string, user: AuthUser) {
+  if (scope === 'board') {
+    return assertBoardScope(scopeId, user);
+  }
+
+  if (scope === 'team') {
+    return assertTeamScope(scopeId, user, { collective: true });
+  }
+
+  return { status: 403 as const, message: `Unknown insight scope: ${scope}` };
+}
+
+// ---------- Lot F: computation, shared by the read and the write ----------
+// The GET endpoints below return these results directly; the POST endpoints
+// return the same thing *and* record it. Neither re-implements the analysis.
+
+async function computeTeamRecommendations(teamId: string, days: number) {
+  const [members, projectIds, pulse] = await Promise.all([
+    getTeamMembers(teamId),
+    getTeamProjectIds(teamId),
+    computeTeamPulseForTeam(teamId, days),
+  ]);
+
+  const [focusScores, signals] = await Promise.all([
+    Promise.all(members.map((member) => computeUserFocus(member.email, days))),
+    collectWeakSignals(members, projectIds),
+  ]);
+
+  return {
+    recommendations: generateRecommendations({ pulse, focusScores, signals }),
+    context: { pulse, focusScores, signals, projectIds },
+  };
+}
+
+async function computeSprintDoctor(boardId: string, days: number) {
+  const [tasks, history] = await Promise.all([
+    fetchBoardTasks(boardId),
+    fetchBoardHistory(boardId),
+  ]);
+
+  return { diagnosis: diagnoseSprint(tasks, history, days), taskCount: tasks.length };
+}
+
+async function computeBrain(teamId: string, days: number) {
+  // Operational reality = every task and move across all the team's boards.
+  const boardRows = await db.execute({
+    sql: 'SELECT id FROM boards WHERE team_id = ?',
+    args: [teamId],
+  });
+  const boardIds = (boardRows.rows as unknown as Array<{ id: string }>).map((row) => row.id);
+
+  const [tasksPerBoard, historyPerBoard, members, projectIds] = await Promise.all([
+    Promise.all(boardIds.map((boardId) => fetchBoardTasks(boardId))),
+    Promise.all(boardIds.map((boardId) => fetchBoardHistory(boardId))),
+    getTeamMembers(teamId),
+    getTeamProjectIds(teamId),
+  ]);
+  const tasks = tasksPerBoard.flat();
+  const history = historyPerBoard
+    .flat()
+    .sort((left, right) => left.created_at.localeCompare(right.created_at));
+
+  const [focusScores, signals] = await Promise.all([
+    Promise.all(members.map((member) => computeUserFocus(member.email, days))),
+    collectWeakSignals(members, projectIds),
+  ]);
+
+  return { brain: interpretReality(tasks, history, focusScores, signals, days), taskCount: tasks.length };
+}
+
 export default new Elysia()
   // AI-01 — Generate contextual recommendations for a team.
   // Inputs (per spec): KPIs, weak signals, project context, historical patterns.
@@ -205,16 +286,13 @@ export default new Elysia()
       return { message: 'Unauthorized' };
     }
 
-    const team = await db.execute({ sql: 'SELECT id FROM teams WHERE id = ?', args: [params.teamId] });
-    if (team.rows.length === 0) {
-      set.status = 404;
-      return { message: 'Team not found' };
-    }
-
-    const allowed = hasPermission(user.role, 'view_team_kpis') || (await isTeamMember(params.teamId, user.id));
-    if (!allowed) {
-      set.status = 403;
-      return { message: 'Forbidden' };
+    // Lot C — AI findings name individual members, so this is collective
+    // data: the manager responsible for *this* team, or admin. The old check
+    // let any manager read any team, and any member read the whole team.
+    const denial = await assertTeamScope(params.teamId, user, { collective: true });
+    if (denial) {
+      set.status = denial.status;
+      return { message: denial.message };
     }
 
     if (!isAiEnabled()) {
@@ -223,20 +301,7 @@ export default new Elysia()
     }
 
     const days = Number(query.days) > 0 ? Number(query.days) : 30;
-
-    const [members, projectIds, pulse] = await Promise.all([
-      getTeamMembers(params.teamId),
-      getTeamProjectIds(params.teamId),
-      computeTeamPulseForTeam(params.teamId, days),
-    ]);
-
-    const [focusScores, signals] = await Promise.all([
-      Promise.all(members.map((member) => computeUserFocus(member.email, days))),
-      collectWeakSignals(members, projectIds),
-    ]);
-
-    const recommendations = generateRecommendations({ pulse, focusScores, signals });
-    const insights = await storeInsights('team', params.teamId, recommendations);
+    const { recommendations, context } = await computeTeamRecommendations(params.teamId, days);
 
     return {
       teamId: params.teamId,
@@ -244,8 +309,48 @@ export default new Elysia()
       // Spec: the AI never takes automatic decisions — a manager must
       // accept or dismiss each insight via PATCH /ai/insights/:id.
       requiresHumanValidation: true,
+      // Lot F — reading no longer files findings. Nothing here has an id yet;
+      // POST the same path to record them.
+      persisted: false,
+      recommendations: previewInsights(recommendations),
+      context,
+      generatedAt: new Date().toISOString(),
+    };
+  }, {
+    query: t.Object({ days: t.Optional(t.String()) }),
+  })
+
+  // AI-01 (explicit action) — run the analysis *and* file the findings for
+  // manager validation. This is the only path that writes ai_insights.
+  .post('/ai/teams/:teamId/recommendations', async ({ headers, params, query, set }) => {
+    const user = await getCurrentUser(headers.authorization);
+    if (!user) {
+      set.status = 401;
+      return { message: 'Unauthorized' };
+    }
+
+    const denial = await assertTeamScope(params.teamId, user, { collective: true });
+    if (denial) {
+      set.status = denial.status;
+      return { message: denial.message };
+    }
+
+    if (!isAiEnabled()) {
+      set.status = 503;
+      return { message: 'AI recommendation generation is currently disabled' };
+    }
+
+    const days = Number(query.days) > 0 ? Number(query.days) : 30;
+    const { recommendations, context } = await computeTeamRecommendations(params.teamId, days);
+    const insights = await storeInsights('team', params.teamId, recommendations);
+
+    return {
+      teamId: params.teamId,
+      windowDays: days,
+      requiresHumanValidation: true,
+      persisted: true,
       recommendations: insights,
-      context: { pulse, focusScores, signals, projectIds },
+      context,
       generatedAt: new Date().toISOString(),
     };
   }, {
@@ -279,12 +384,50 @@ export default new Elysia()
     }
 
     const days = Number(query.days) > 0 ? Number(query.days) : 14;
-    const [tasks, history] = await Promise.all([
-      fetchBoardTasks(params.boardId),
-      fetchBoardHistory(params.boardId),
-    ]);
+    const { diagnosis, taskCount } = await computeSprintDoctor(params.boardId, days);
 
-    const diagnosis = diagnoseSprint(tasks, history, days);
+    return {
+      boardId: params.boardId,
+      windowDays: days,
+      requiresHumanValidation: true,
+      persisted: false,
+      sprint: { score: diagnosis.score, verdict: diagnosis.verdict },
+      findings: previewInsights(diagnosis.findings),
+      metrics: diagnosis.metrics,
+      confidence: assessConfidence(taskCount, MIN_TASKS_FOR_DIAGNOSIS, 'tasks'),
+      generatedAt: new Date().toISOString(),
+    };
+  }, {
+    query: t.Object({ days: t.Optional(t.String()) }),
+  })
+
+  // AI-02 (explicit action) — diagnose *and* record the run, so the sprint
+  // score keeps a trend history without every dashboard refresh adding a point.
+  .post('/ai/boards/:boardId/sprint-doctor', async ({ headers, params, query, set }) => {
+    const user = await getCurrentUser(headers.authorization);
+    if (!user) {
+      set.status = 401;
+      return { message: 'Unauthorized' };
+    }
+
+    const board = await getBoard(params.boardId);
+    if (!board) {
+      set.status = 404;
+      return { message: 'Board not found' };
+    }
+
+    if (!(await canViewBoardKpis(board, user)) || user.role === 'developer') {
+      set.status = 403;
+      return { message: 'Only the responsible manager or an admin can record a sprint diagnosis' };
+    }
+
+    if (!isAiEnabled()) {
+      set.status = 503;
+      return { message: 'AI recommendation generation is currently disabled' };
+    }
+
+    const days = Number(query.days) > 0 ? Number(query.days) : 14;
+    const { diagnosis, taskCount } = await computeSprintDoctor(params.boardId, days);
     const findings = await storeInsights('board', params.boardId, diagnosis.findings);
 
     // Persisted separately from ai_insights (which only keeps the findings
@@ -296,9 +439,11 @@ export default new Elysia()
       boardId: params.boardId,
       windowDays: days,
       requiresHumanValidation: true,
+      persisted: true,
       sprint: { score: diagnosis.score, verdict: diagnosis.verdict },
       findings,
       metrics: diagnosis.metrics,
+      confidence: assessConfidence(taskCount, MIN_TASKS_FOR_DIAGNOSIS, 'tasks'),
       generatedAt: new Date().toISOString(),
     };
   }, {
@@ -316,16 +461,13 @@ export default new Elysia()
       return { message: 'Unauthorized' };
     }
 
-    const team = await db.execute({ sql: 'SELECT id FROM teams WHERE id = ?', args: [params.teamId] });
-    if (team.rows.length === 0) {
-      set.status = 404;
-      return { message: 'Team not found' };
-    }
-
-    const allowed = hasPermission(user.role, 'view_team_kpis') || (await isTeamMember(params.teamId, user.id));
-    if (!allowed) {
-      set.status = 403;
-      return { message: 'Forbidden' };
+    // Lot C — AI findings name individual members, so this is collective
+    // data: the manager responsible for *this* team, or admin. The old check
+    // let any manager read any team, and any member read the whole team.
+    const denial = await assertTeamScope(params.teamId, user, { collective: true });
+    if (denial) {
+      set.status = denial.status;
+      return { message: denial.message };
     }
 
     if (!isAiEnabled()) {
@@ -334,37 +476,56 @@ export default new Elysia()
     }
 
     const days = Number(query.days) > 0 ? Number(query.days) : 30;
+    const { brain, taskCount } = await computeBrain(params.teamId, days);
 
-    // Operational reality = every task and move across all the team's boards.
-    const boardRows = await db.execute({
-      sql: 'SELECT id FROM boards WHERE team_id = ?',
-      args: [params.teamId],
-    });
-    const boardIds = (boardRows.rows as unknown as Array<{ id: string }>).map((row) => row.id);
+    return {
+      teamId: params.teamId,
+      windowDays: days,
+      requiresHumanValidation: true,
+      persisted: false,
+      brain: {
+        deliverySlow: brain.deliverySlow,
+        symptoms: brain.symptoms,
+        hypotheses: brain.hypotheses,
+        interpretation: brain.interpretation,
+      },
+      findings: previewInsights(brain.findings),
+      metrics: brain.metrics,
+      confidence: assessConfidence(taskCount, MIN_TASKS_FOR_DIAGNOSIS, 'tasks'),
+      generatedAt: new Date().toISOString(),
+    };
+  }, {
+    query: t.Object({ days: t.Optional(t.String()) }),
+  })
 
-    const [tasksPerBoard, historyPerBoard, members, projectIds] = await Promise.all([
-      Promise.all(boardIds.map((boardId) => fetchBoardTasks(boardId))),
-      Promise.all(boardIds.map((boardId) => fetchBoardHistory(boardId))),
-      getTeamMembers(params.teamId),
-      getTeamProjectIds(params.teamId),
-    ]);
-    const tasks = tasksPerBoard.flat();
-    const history = historyPerBoard
-      .flat()
-      .sort((left, right) => left.created_at.localeCompare(right.created_at));
+  // AI-03 (explicit action) — interpret *and* file the resulting findings.
+  .post('/ai/teams/:teamId/brain', async ({ headers, params, query, set }) => {
+    const user = await getCurrentUser(headers.authorization);
+    if (!user) {
+      set.status = 401;
+      return { message: 'Unauthorized' };
+    }
 
-    const [focusScores, signals] = await Promise.all([
-      Promise.all(members.map((member) => computeUserFocus(member.email, days))),
-      collectWeakSignals(members, projectIds),
-    ]);
+    const denial = await assertTeamScope(params.teamId, user, { collective: true });
+    if (denial) {
+      set.status = denial.status;
+      return { message: denial.message };
+    }
 
-    const brain = interpretReality(tasks, history, focusScores, signals, days);
+    if (!isAiEnabled()) {
+      set.status = 503;
+      return { message: 'AI recommendation generation is currently disabled' };
+    }
+
+    const days = Number(query.days) > 0 ? Number(query.days) : 30;
+    const { brain, taskCount } = await computeBrain(params.teamId, days);
     const findings = await storeInsights('team', params.teamId, brain.findings);
 
     return {
       teamId: params.teamId,
       windowDays: days,
       requiresHumanValidation: true,
+      persisted: true,
       brain: {
         deliverySlow: brain.deliverySlow,
         symptoms: brain.symptoms,
@@ -373,6 +534,7 @@ export default new Elysia()
       },
       findings,
       metrics: brain.metrics,
+      confidence: assessConfidence(taskCount, MIN_TASKS_FOR_DIAGNOSIS, 'tasks'),
       generatedAt: new Date().toISOString(),
     };
   }, {
@@ -390,6 +552,12 @@ export default new Elysia()
     if (!hasPermission(user.role, 'view_team_kpis')) {
       set.status = 403;
       return { message: 'Forbidden' };
+    }
+
+    const denial = await assertInsightScope(query.scope, query.scopeId, user);
+    if (denial) {
+      set.status = denial.status;
+      return { message: denial.message };
     }
 
     const limit = Number(query.limit) > 0 ? Math.min(Number(query.limit), 200) : 50;
@@ -440,6 +608,12 @@ export default new Elysia()
     if (!insight) {
       set.status = 404;
       return { message: 'Insight not found' };
+    }
+
+    const denial = await assertInsightScope(insight.scope, insight.scope_id, user);
+    if (denial) {
+      set.status = denial.status;
+      return { message: denial.message };
     }
 
     if (insight.status !== 'pending') {

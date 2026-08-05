@@ -7,6 +7,8 @@ import { parsePagination, buildPaginationMeta } from '../lib/pagination';
 import { normalizeText, isValidDateString, isValidDateRange } from '../lib/validation';
 import { logAuditEvent } from '../lib/audit';
 import { clientIpFromHeaders } from '../lib/rateLimit';
+import { findActiveBoardsForProject, findActiveBoardsForProjectTeam } from '../lib/relations';
+import { assertTeamScope, type ScopeUser } from '../lib/scope';
 
 const ALLOWED_STATUSES = ['active', 'on_hold', 'completed', 'archived'];
 
@@ -346,6 +348,17 @@ export default new Elysia()
     const project = await getProjectById(params.projectId);
     if (!project) return notFound(set, 'Project not found');
 
+    // Lot D — the old behaviour nulled out `linked_project` on every board
+    // pointing here, which is exactly how active boards ended up with no
+    // project. Refuse instead, and name the boards that block the delete.
+    const blockingBoards = await findActiveBoardsForProject(params.projectId);
+    if (blockingBoards.length > 0) {
+      return conflict(
+        set,
+        `Cannot delete this project: ${blockingBoards.length} active board(s) are linked to it. Archive or relink them first.`,
+      );
+    }
+
     try {
       await db.execute({ sql: 'UPDATE boards SET linked_project = NULL WHERE linked_project = ?', args: [params.projectId] });
       await db.execute({ sql: 'DELETE FROM projects WHERE id = ?', args: [params.projectId] });
@@ -379,12 +392,13 @@ export default new Elysia()
     const allowed = await canAccessProject(project, user);
     if (!allowed) return forbidden(set, 'You do not have access to this project');
 
-    const teamResult = await db.execute({
-      sql: 'SELECT id FROM teams WHERE id = ?',
-      args: [teamId],
-    });
-
-    if (teamResult.rows.length === 0) return notFound(set, 'Team not found');
+    // Lot C — the project was scoped, the team was not: a manager could pull
+    // any team on the platform into their own project by id.
+    const teamDenial = await assertTeamScope(teamId, user as unknown as ScopeUser, { collective: true });
+    if (teamDenial) {
+      set.status = teamDenial.status;
+      return { message: teamDenial.message };
+    }
 
     try {
       await db.execute({
@@ -416,9 +430,28 @@ export default new Elysia()
     const allowed = await canAccessProject(project, user);
     if (!allowed) return forbidden(set, 'You do not have access to this project');
 
+    // Lot D — detaching the pair while a board still uses it would leave that
+    // board pointing at a project its team no longer belongs to.
+    const blockingBoards = await findActiveBoardsForProjectTeam(params.projectId, params.teamId);
+    if (blockingBoards.length > 0) {
+      return conflict(
+        set,
+        `Cannot detach this team: ${blockingBoards.length} active board(s) use this project–team pair. Archive or relink them first.`,
+      );
+    }
+
     await db.execute({
       sql: 'DELETE FROM project_teams WHERE project_id = ? AND team_id = ?',
       args: [params.projectId, params.teamId],
+    });
+
+    await logAuditEvent({
+      action: 'project_team_detached',
+      actorEmail: user.email,
+      targetType: 'project',
+      targetId: params.projectId,
+      details: { teamId: params.teamId },
+      ipAddress: clientIpFromHeaders(headers as Record<string, string | undefined>),
     });
 
     return { message: 'Team removed from project' };

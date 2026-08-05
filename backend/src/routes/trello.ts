@@ -2,6 +2,7 @@ import { Elysia, t } from 'elysia';
 import { db } from '../../db';
 import { getCurrentUser } from './board/shared';
 import { hasPermission } from '../lib/permissions';
+import { validateBoardProjectTeam } from '../lib/relations';
 import {
   completeTrelloOAuth,
   createTrelloConnectUrl,
@@ -82,17 +83,32 @@ export default new Elysia()
       return { message: 'You do not have access to this team' };
     }
 
+    // Lot H — project + team are decided here, before a single Trello board
+    // exists in Nibras. The same relationship rules as a manual board apply.
+    const projectId = body.projectId.trim();
+    if (!projectId) {
+      set.status = 400;
+      return { message: 'A Trello import must target a project (projectId is required)' };
+    }
+
+    const relationError = await validateBoardProjectTeam(projectId, teamId, user);
+    if (relationError) {
+      set.status = relationError.status;
+      return { message: relationError.message };
+    }
+
     if (!isTrelloConfigured()) {
       set.status = 503;
       return { message: 'Trello OAuth is not configured' };
     }
 
-    const { authorizationUrl } = await createTrelloConnectUrl(user.email, teamId);
+    const { authorizationUrl } = await createTrelloConnectUrl(user.email, teamId, projectId);
 
     return { authorizationUrl };
   }, {
     body: t.Object({
       teamId: t.String(),
+      projectId: t.String(),
     }),
   })
 
@@ -133,8 +149,15 @@ export default new Elysia()
       return { message: 'You do not have permission to manage integrations' };
     }
 
-    const jobId = await scheduleTrelloSyncForConnection(body.connectionId, user.email);
-    return { message: 'Trello sync queued', jobId };
+    // Not found *or* not yours — both answer 404 so the endpoint cannot be
+    // used to probe which connection ids exist.
+    try {
+      const jobId = await scheduleTrelloSyncForConnection(body.connectionId, user.email);
+      return { message: 'Trello sync queued', jobId };
+    } catch {
+      set.status = 404;
+      return { message: 'Trello connection not found' };
+    }
   }, {
     body: t.Object({
       connectionId: t.String(),
@@ -154,7 +177,13 @@ export default new Elysia()
       return { message: 'You do not have permission to manage integrations' };
     }
 
-    await disconnectTrelloConnection(body.connectionId, user.email);
+    try {
+      await disconnectTrelloConnection(body.connectionId, user.email);
+    } catch {
+      set.status = 404;
+      return { message: 'Trello connection not found' };
+    }
+
     return { message: 'Trello connection disconnected' };
   }, {
     body: t.Object({

@@ -6,6 +6,10 @@ import { logAuditEvent } from '../../lib/audit';
 import { clientIpFromHeaders } from '../../lib/rateLimit';
 import { recalculateBoardState } from './metrics';
 import {
+  countActiveTasksOnBoard,
+  validateBoardProjectTeam,
+} from '../../lib/relations';
+import {
   DEFAULT_COLUMNS,
   VISIBILITIES,
   type BoardRow,
@@ -94,23 +98,20 @@ export default new Elysia()
     }
 
     const source = normalizeText(body.source) || 'manual';
-    const linkedProject = normalizeText(body.linkedProject) || null;
+
+    // Lot D — an active board without a project produces orphaned work that no
+    // KPI or trajectory read can attribute. The link is mandatory at creation.
+    const linkedProject = normalizeText(body.linkedProject);
+    if (!linkedProject) {
+      set.status = 400;
+      return { message: 'A board must be linked to a project (linkedProject is required)' };
+    }
 
     // Every board must belong to a team — task assignment is scoped to its members.
     const teamId = normalizeText(body.teamId);
     if (!teamId) {
       set.status = 400;
       return { message: 'A board must be assigned to a team' };
-    }
-
-    let linkedProjectName: string | null = null;
-    if (linkedProject) {
-      const project = await getProjectById(linkedProject);
-      if (!project) {
-        set.status = 404;
-        return { message: 'Linked project not found' };
-      }
-      linkedProjectName = project.name;
     }
 
     const teamResult = await db.execute({
@@ -128,6 +129,16 @@ export default new Elysia()
       set.status = 403;
       return { message: 'Only the team manager or admin can attach a team board' };
     }
+
+    // Project must exist, be attached to that team, and the caller must be the
+    // manager responsible for the pair.
+    const relationError = await validateBoardProjectTeam(linkedProject, teamId, user);
+    if (relationError) {
+      set.status = relationError.status;
+      return { message: relationError.message };
+    }
+
+    const linkedProjectName = (await getProjectById(linkedProject))?.name ?? null;
 
     const boardId = crypto.randomUUID();
     await db.execute({
@@ -290,20 +301,6 @@ export default new Elysia()
       values.push(body.source.trim() || 'manual');
     }
 
-    if (typeof body.linkedProject === 'string') {
-      const linkedProject = body.linkedProject.trim() || null;
-      if (linkedProject) {
-        const project = await getProjectById(linkedProject);
-        if (!project) {
-          set.status = 404;
-          return { message: 'Linked project not found' };
-        }
-      }
-
-      updates.push('linked_project = ?');
-      values.push(linkedProject);
-    }
-
     if (typeof body.visibility === 'string') {
       const visibility = body.visibility.trim();
       if (!VISIBILITIES.has(visibility)) {
@@ -315,32 +312,67 @@ export default new Elysia()
       values.push(visibility);
     }
 
-    if (typeof body.teamId === 'string') {
-      const teamId = body.teamId.trim();
+    // Lot D — project and team are one relationship, so they are validated
+    // together against the *resulting* pair, whichever of the two moved.
+    const isArchived = Boolean(boardAccess.board.archived_at);
+    const projectChanged = typeof body.linkedProject === 'string';
+    const teamChanged = typeof body.teamId === 'string';
+
+    if (projectChanged || teamChanged) {
+      const nextProject = projectChanged
+        ? body.linkedProject!.trim()
+        : (boardAccess.board.linked_project ?? '');
+      const nextTeam = teamChanged ? body.teamId!.trim() : (boardAccess.board.team_id ?? '');
+
       // A board must always keep a team — it cannot be unset.
-      if (!teamId) {
+      if (!nextTeam) {
         set.status = 400;
         return { message: 'A board must be assigned to a team' };
       }
 
-      const teamResult = await db.execute({
-        sql: 'SELECT id, manager_id FROM teams WHERE id = ?',
-        args: [teamId],
-      });
-
-      const teamRow = teamResult.rows[0] as { id: string; manager_id: string } | undefined;
-      if (!teamRow) {
-        set.status = 404;
-        return { message: 'Team not found' };
+      // Nor can an active board be stripped of its project.
+      if (!nextProject && !isArchived) {
+        set.status = 409;
+        return {
+          message: 'An active board must stay linked to a project. Archive the board first (POST /boards/:boardId/archive) if it is no longer in use.',
+        };
       }
 
-      if (teamRow.manager_id !== user.id && user.role !== 'admin') {
-        set.status = 403;
-        return { message: 'Only the team manager or admin can attach a team board' };
+      if (teamChanged) {
+        const teamResult = await db.execute({
+          sql: 'SELECT id, manager_id FROM teams WHERE id = ?',
+          args: [nextTeam],
+        });
+
+        const teamRow = teamResult.rows[0] as { id: string; manager_id: string } | undefined;
+        if (!teamRow) {
+          set.status = 404;
+          return { message: 'Team not found' };
+        }
+
+        if (teamRow.manager_id !== user.id && user.role !== 'admin') {
+          set.status = 403;
+          return { message: 'Only the team manager or admin can attach a team board' };
+        }
       }
 
-      updates.push('team_id = ?');
-      values.push(teamId);
+      if (nextProject) {
+        const relationError = await validateBoardProjectTeam(nextProject, nextTeam, user);
+        if (relationError) {
+          set.status = relationError.status;
+          return { message: relationError.message };
+        }
+      }
+
+      if (projectChanged) {
+        updates.push('linked_project = ?');
+        values.push(nextProject || null);
+      }
+
+      if (teamChanged) {
+        updates.push('team_id = ?');
+        values.push(nextTeam);
+      }
     }
 
     if (updates.length === 0) {
@@ -393,6 +425,17 @@ export default new Elysia()
       return { message: boardAccess.error };
     }
 
+    // Lot D — deleting a board that still holds live work orphans those tasks
+    // (and every history/KPI row that references them). Archive instead.
+    const activeTasks = await countActiveTasksOnBoard(params.boardId);
+    if (activeTasks > 0) {
+      set.status = 409;
+      return {
+        message: `This board still has ${activeTasks} active task(s) and cannot be deleted. Close them, or archive the board instead (POST /boards/${params.boardId}/archive).`,
+        activeTasks,
+      };
+    }
+
     await db.execute({ sql: 'DELETE FROM task_signals WHERE board_id = ?', args: [params.boardId] });
     await db.execute({ sql: 'DELETE FROM board_metrics WHERE board_id = ?', args: [params.boardId] });
     await db.execute({ sql: 'DELETE FROM task_assignment_history WHERE board_id = ?', args: [params.boardId] });
@@ -411,6 +454,95 @@ export default new Elysia()
     });
 
     return { message: 'Board deleted successfully' };
+  })
+
+  // Lot D — the escape hatch for boards that can no longer be deleted: retire
+  // the board without breaking the tasks, history and KPI rows hanging off it.
+  .post('/boards/:boardId/archive', async ({ headers, params, set }) => {
+    const user = await getCurrentUser(headers.authorization);
+    if (!user) {
+      set.status = 401;
+      return { message: 'Unauthorized' };
+    }
+
+    const boardAccess = await getManageableBoard(params.boardId, user);
+    if ('error' in boardAccess) {
+      set.status = boardAccess.status;
+      return { message: boardAccess.error };
+    }
+
+    if (boardAccess.board.archived_at) {
+      set.status = 409;
+      return { message: 'Board is already archived' };
+    }
+
+    await db.execute({
+      sql: 'UPDATE boards SET archived_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+      args: [params.boardId],
+    });
+
+    await logAuditEvent({
+      action: 'board_archived',
+      actorEmail: user.email,
+      targetType: 'board',
+      targetId: params.boardId,
+      details: { title: boardAccess.board.title },
+      ipAddress: clientIpFromHeaders(headers as Record<string, string | undefined>),
+    });
+
+    return { message: 'Board archived successfully' };
+  })
+
+  .post('/boards/:boardId/unarchive', async ({ headers, params, set }) => {
+    const user = await getCurrentUser(headers.authorization);
+    if (!user) {
+      set.status = 401;
+      return { message: 'Unauthorized' };
+    }
+
+    const boardAccess = await getManageableBoard(params.boardId, user);
+    if ('error' in boardAccess) {
+      set.status = boardAccess.status;
+      return { message: boardAccess.error };
+    }
+
+    if (!boardAccess.board.archived_at) {
+      set.status = 409;
+      return { message: 'Board is not archived' };
+    }
+
+    // Coming back to active means the active-board rules apply again: the
+    // board needs a project, and that project must still hold its team.
+    if (!boardAccess.board.linked_project || !boardAccess.board.team_id) {
+      set.status = 409;
+      return { message: 'Link the board to a project and a team before unarchiving it' };
+    }
+
+    const relationError = await validateBoardProjectTeam(
+      boardAccess.board.linked_project,
+      boardAccess.board.team_id,
+      user,
+    );
+    if (relationError) {
+      set.status = relationError.status;
+      return { message: relationError.message };
+    }
+
+    await db.execute({
+      sql: 'UPDATE boards SET archived_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+      args: [params.boardId],
+    });
+
+    await logAuditEvent({
+      action: 'board_unarchived',
+      actorEmail: user.email,
+      targetType: 'board',
+      targetId: params.boardId,
+      details: { title: boardAccess.board.title },
+      ipAddress: clientIpFromHeaders(headers as Record<string, string | undefined>),
+    });
+
+    return { message: 'Board unarchived successfully' };
   })
 
   .get('/boards/:boardId/metrics', async ({ headers, params, set }) => {

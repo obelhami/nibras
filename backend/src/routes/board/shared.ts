@@ -1,6 +1,7 @@
 import { db } from '../../../db';
 import { verifyAuthToken } from '../../lib/jwt';
 import { hasPermission } from '../../lib/permissions';
+import { assertBoardScope } from '../../lib/scope';
 
 // ---------- types ----------
 
@@ -20,6 +21,9 @@ export type BoardRow = {
   visibility: string;
   team_id: string | null;
   owner_email: string;
+  // Lot D — set when the board is retired instead of deleted; an archived
+  // board is exempt from the "active board must have a project" rule.
+  archived_at: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -179,19 +183,6 @@ export async function getBoardTasks(boardId: string) {
 
 // ---------- access control ----------
 
-async function userHasTeamAccess(board: BoardRow, userId: string) {
-  if (!board.team_id) {
-    return false;
-  }
-
-  const result = await db.execute({
-    sql: 'SELECT 1 FROM team_members WHERE team_id = ? AND user_id = ? LIMIT 1',
-    args: [board.team_id, userId],
-  });
-
-  return result.rows.length > 0;
-}
-
 // BR-07 : "A Manager only sees teams or projects under responsibility."
 // Un manager n'a accès qu'aux boards des équipes dont IL est le manager
 // (teams.manager_id), pas à tous les boards de la plateforme.
@@ -206,29 +197,6 @@ async function isManagerOfBoardTeam(teamId: string | null, userId: string) {
   });
 
   return result.rows.length > 0;
-}
-
-async function canAccessBoard(board: BoardRow, user: AuthUser) {
-  if (user.role === 'admin') {
-    return true;
-  }
-
-  if (board.owner_email === user.email) {
-    return true;
-  }
-
-  if (board.visibility === 'public') {
-    return true;
-  }
-
-  // BR-07 : un manager ne voit que les boards des équipes qu'il dirige,
-  // pas tous les boards. Sinon, on retombe sur l'appartenance à l'équipe
-  // (developer membre de l'équipe du board).
-  if (user.role === 'manager') {
-    return isManagerOfBoardTeam(board.team_id, user.id);
-  }
-
-  return userHasTeamAccess(board, user.id);
 }
 
 async function canManageBoard(board: BoardRow, user: AuthUser) {
@@ -249,15 +217,25 @@ async function canManageBoard(board: BoardRow, user: AuthUser) {
   return hasPermission(user.role, 'create_board');
 }
 
+/**
+ * Lot C — read access to a board now goes through the shared `assertBoardScope`
+ * guard rather than a copy of the rule living here. Every board, column and
+ * task route already calls this function, so pointing it at the guard applies
+ * Lot C across all of them without touching each endpoint.
+ */
 export async function getAccessibleBoard(boardId: string, user: AuthUser) {
+  const denial = await assertBoardScope(boardId, user);
+  if (denial) {
+    // Callers (and their tests) expect `error`, and a bare 'Forbidden'.
+    return {
+      error: denial.status === 404 ? 'Board not found' : 'Forbidden',
+      status: denial.status,
+    };
+  }
+
   const board = await getBoard(boardId);
   if (!board) {
     return { error: 'Board not found', status: 404 as const };
-  }
-
-  const allowed = await canAccessBoard(board, user);
-  if (!allowed) {
-    return { error: 'Forbidden', status: 403 as const };
   }
 
   return { board };

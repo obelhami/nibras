@@ -5,6 +5,7 @@ import { hasPermission } from '../../lib/permissions';
 import { logAuditEvent } from '../../lib/audit';
 import { clientIpFromHeaders } from '../../lib/rateLimit';
 import { recalculateBoardState } from './metrics';
+import { notifyTaskAssigned, notifyTaskMoved } from '../../lib/notifications';
 import {
   PRIORITIES,
   type ColumnRow,
@@ -208,6 +209,7 @@ export default new Elysia()
     // Module 6 — CDC: track field-level edits (title/priority/dueDate/complexity)
     // that task_history previously only recorded for column moves.
     const fieldChanges: string[] = [];
+    let reassignedTo: string | null = null;
 
     if (typeof body.title === 'string') {
       const title = body.title.trim();
@@ -292,6 +294,8 @@ export default new Elysia()
             user.email,
           ],
         });
+
+        reassignedTo = member.email;
       }
 
       updates.push('assignee_id = ?', 'assignee_email = ?');
@@ -326,6 +330,17 @@ export default new Elysia()
         targetId: params.taskId,
         details: { boardId: params.boardId, changes: fieldChanges },
         ipAddress: clientIpFromHeaders(headers as Record<string, string | undefined>),
+      });
+    }
+
+    // Lot G — the person who just picked up the work needs to hear about it.
+    if (reassignedTo && reassignedTo !== user.email) {
+      await notifyTaskAssigned({
+        recipientEmail: reassignedTo,
+        taskTitle: task.title,
+        taskId: params.taskId,
+        boardId: params.boardId,
+        assignedBy: user.email,
       });
     }
 
@@ -435,6 +450,19 @@ export default new Elysia()
       },
       ipAddress: clientIpFromHeaders(headers as Record<string, string | undefined>),
     });
+
+    // Lot G — a move changes the task's risk picture, so the assignee is told
+    // when somebody else moved their work.
+    if (task.assignee_email && task.assignee_email !== user.email) {
+      await notifyTaskMoved({
+        recipientEmail: task.assignee_email,
+        taskTitle: task.title,
+        taskId: params.taskId,
+        fromColumn: sourceColumn?.name ?? task.status_slug,
+        toColumn: targetColumn.name,
+        movedBy: user.email,
+      });
+    }
 
     const snapshot = await recalculateBoardState(params.boardId);
 

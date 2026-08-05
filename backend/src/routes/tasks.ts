@@ -7,6 +7,7 @@ import { parsePagination, buildPaginationMeta } from '../lib/pagination';
 import { normalizeText, isValidDateString } from '../lib/validation';
 import { logAuditEvent } from '../lib/audit';
 import { clientIpFromHeaders } from '../lib/rateLimit';
+import { recalculateBoardState } from './board/metrics';
 // Priorités valides — identiques à board.ts (Hamza) pour cohérence.
 const PRIORITIES = new Set(['low', 'medium', 'high', 'urgent']);
 
@@ -356,6 +357,10 @@ export default new Elysia()
       args: [riskScore, params.taskId, params.boardId],
     });
 
+    // Lot G — the board's risk signals are recomputed right after the mutation
+    // that changed them, rather than on the next read.
+    await recalculateBoardState(params.boardId);
+
     return { message: 'riskScore updated successfully', riskScore };
   }, {
     body: t.Object({ riskScore: t.Union([t.Number(), t.Null()]) }),
@@ -486,6 +491,10 @@ export default new Elysia()
       ],
     });
 
+    // Lot G — closing removes the task from the overdue/blocked population, so
+    // the board's signals are refreshed as part of the mutation.
+    await recalculateBoardState(params.boardId);
+
     return {
       message: 'Task closed successfully',
       task: { id: task.id, status: doneColumn.slug, columnId: doneColumn.id },
@@ -534,6 +543,8 @@ export default new Elysia()
       details: { title: task.title, boardId: params.boardId },
       ipAddress: clientIpFromHeaders(headers as Record<string, string | undefined>),
     });
-    
+
+    await recalculateBoardState(params.boardId);
+
     return { message: 'Task deleted successfully' };
   });
